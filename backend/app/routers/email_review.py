@@ -74,29 +74,25 @@ class DeferAssociationBody(BaseModel):
 
 async def _scan_all_emails_bg(only_unscanned: bool = False):
     """
-    Background task: iterate every lead with a website, fetch + scrape for a
-    domain-matched email, and record mismatches in email_corrections table.
+    Background task: iterate every lead with a website, fetch + scrape via the
+    unified async LeadDiscoveryService pipeline for a domain-matched email, and
+    record mismatches in email_corrections table.
     Skips leads already with a pending correction entry.
     """
-    # Import here to avoid circular imports at startup
-    import sys
-    from pathlib import Path
-    auditor_path = Path(__file__).resolve().parents[3] / "auditor" / "auditor"
-    if str(auditor_path) not in sys.path:
-        sys.path.insert(0, str(auditor_path))
-
-    try:
-        from auditor.email_finder import find_domain_email, should_update_email
-        from auditor.core import make_session as make_http, normalize_url, fetch_page, get_domain
-    except ImportError as e:
-        logger.error(f"[email-review] Could not import auditor: {e}")
-        return
+    import aiohttp
+    from app.services.lead_discovery_service import (
+        LeadDiscoveryService,
+        extract_domain_from_url,
+    )
+    from app.utils.email_constants import is_directory_or_platform_email
 
     logger.info("[email-review] Starting full email scan for all leads…")
     found_count = 0
     checked = 0
+    discovery_svc = LeadDiscoveryService()
+    timeout = aiohttp.ClientTimeout(total=15)
 
-    async with AsyncSessionLocal() as db:
+    async with aiohttp.ClientSession(timeout=timeout) as http_session, AsyncSessionLocal() as db:
         # Fetch leads that have a website
         q = select(Lead).where(Lead.website.isnot(None), Lead.website != "")
         if only_unscanned:
@@ -121,34 +117,28 @@ async def _scan_all_emails_bg(only_unscanned: bool = False):
                 if existing.scalar_one_or_none():
                     continue  # already has pending review
 
-                # Run HTTP fetch + email finder in thread pool
-                loop = asyncio.get_running_loop()
-
-                def _find(url, db_email):
-                    try:
-                        http = make_http()
-                        norm = normalize_url(url)
-                        page = fetch_page(norm, http)
-                        if not page["ok"]:
-                            return None, None
-                        domain = get_domain(norm)
-                        em, src = find_domain_email(
-                            website_url=norm,
-                            homepage_soup=page["soup"],
-                            homepage_html=page["html"],
-                            session=http,
-                        )
-                        host = domain.lstrip("www.")
-                        if em and should_update_email(db_email, em, host):
-                            return em, src
-                        return None, None
-                    except Exception as ex:
-                        logger.debug(f"[email-review] scan error for {url}: {ex}")
-                        return None, None
-
-                found_email, source = await loop.run_in_executor(
-                    None, _find, website, lead.email
+                ok, _reason, _best, candidates, final_url = await discovery_svc.inspect_website_detailed(
+                    http_session,
+                    website=website,
+                    business_name=lead.business_name or "",
                 )
+
+                found_email = None
+                source = None
+                if ok and candidates:
+                    site_domain = extract_domain_from_url(final_url or website)
+                    current_email = (lead.email or "").strip().lower()
+                    for cand in candidates:
+                        cand_email = (cand.get("email") or "").strip().lower()
+                        cand_dom = (cand.get("email_domain") or "").strip().lower()
+                        if not cand_email or cand_email == current_email:
+                            continue
+                        if is_directory_or_platform_email(cand_email):
+                            continue
+                        if site_domain and (cand_dom == site_domain or cand_dom.endswith("." + site_domain)):
+                            found_email = cand_email
+                            source = cand.get("source_url") or cand.get("source_type") or "website"
+                            break
 
                 if found_email:
                     correction = EmailCorrection(
@@ -159,11 +149,11 @@ async def _scan_all_emails_bg(only_unscanned: bool = False):
                         status="pending",
                     )
                     db.add(correction)
-                    
+
                 # Mark as scanned
                 lead.last_email_scan_at = datetime.now(timezone.utc)
                 await db.commit()
-                
+
                 if found_email:
                     found_count += 1
                     logger.info(
@@ -172,6 +162,7 @@ async def _scan_all_emails_bg(only_unscanned: bool = False):
                     )
 
             except Exception as e:
+                await db.rollback()
                 logger.warning(f"[email-review] Error scanning lead {lead.id}: {e}")
                 continue
 
@@ -273,8 +264,50 @@ async def accept_correction(
     if not lead:
         raise HTTPException(status_code=404, detail="Lead not found.")
 
+    from sqlalchemy import func
+    dup_res = await db.execute(
+        select(Lead.id).where(
+            func.lower(Lead.email) == correction.new_email.lower(),
+            Lead.id != lead.id,
+        ).limit(1)
+    )
+    if dup_res.scalar_one_or_none():
+        raise HTTPException(
+            status_code=409,
+            detail=f"Email '{correction.new_email}' already belongs to another lead.",
+        )
+
+    from app.services.lead_discovery_service import classify_email_association, extract_domain_from_url
     old_email = lead.email
-    lead.email = correction.new_email
+    new_email = correction.new_email.strip().lower()
+    email_dom = new_email.split("@", 1)[1] if "@" in new_email else ""
+    web_dom = extract_domain_from_url(lead.website) if lead.website else ""
+    assoc_status, assoc_reason, is_safe_assoc = classify_email_association(
+        email=new_email,
+        business_name=lead.business_name or "",
+        website_url=lead.website or "",
+        source_type="email_review_accepted",
+        website_association_status=getattr(lead, "website_association_status", None),
+    )
+
+    lead.email = new_email
+    if correction.source:
+        lead.email_source_url = correction.source
+        lead.email_source_type = "email_review_accepted"
+    lead.email_domain = email_dom or None
+    lead.website_domain = web_dom or lead.website_domain
+    lead.email_domain_match = bool(email_dom and web_dom and (email_dom == web_dom or email_dom.endswith("." + web_dom)))
+    lead.email_business_association_status = assoc_status.value
+    lead.email_association_reason = assoc_reason
+    lead.email_verification_status = "unverified"
+    lead.email_verified_at = None
+    lead.email_verification_details = None
+    if not is_safe_assoc:
+        lead.is_quarantined = True
+        lead.quarantine_reason = assoc_reason
+    elif not getattr(lead, "is_suppressed", False):
+        lead.is_quarantined = False
+        lead.quarantine_reason = None
     lead.status = LeadStatus.new
     lead.last_emailed_at = None
     lead.replied_at = None

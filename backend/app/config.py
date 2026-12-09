@@ -131,6 +131,18 @@ class Settings(BaseSettings):
     TREG_QUOTA_SCOPE_1: str = ""
     TREG_QUOTA_SCOPE_2: str = ""
     TREG_ENABLE_PAID_ENDPOINTS: bool = False
+
+    # Scrape.do (Web Scraping Proxy - Google Maps HTML scraping)
+    SCRAPE_DO_API_KEY_1: str = ""
+    SCRAPE_DO_API_KEY_2: str = ""
+    SCRAPE_DO_QUOTA_SCOPE_1: str = ""
+    SCRAPE_DO_QUOTA_SCOPE_2: str = ""
+
+    # Local Open-Source Google Maps Scrapers
+    GOSOM_GMAPS_BIN: str = ""
+    BOTASAURUS_GMAPS_BIN: str = ""
+    MAHANAI_GMAPS_BIN: str = ""
+
     DISCOVERY_MAX_FILE_SIZE_BYTES: int = 1_048_576
     DISCOVERY_MAX_ENTRIES_PER_FILE: int = 1000
     DISCOVERY_MAX_COMBINATIONS_LIMIT: int = 500
@@ -142,7 +154,8 @@ class Settings(BaseSettings):
     #   shadow -> classify silently, log to activity_log only, no DB state changes
     #   on     -> full AI-driven classification replaces keyword cascade
     REPLY_AI_MODE: str = "off"
-    OLLAMA_URL: str = "http://localhost:11434"
+    REPLY_LLM_PROVIDER: str = "auto"   # auto (groq -> gemini -> ollama) | groq | gemini | ollama
+    OLLAMA_URL: str = "http://127.0.0.1:11434"
     REPLY_LLM_FAST_MODEL: str = "qwen2.5:3b"
     REPLY_LLM_STRONG_MODEL: str = ""   # leave blank to skip escalation
 

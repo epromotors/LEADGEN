@@ -10,6 +10,7 @@ import {
   deferNoWebsiteAssociation,
   bulkApproveNoWebsiteAssociation,
   bulkRejectNoWebsiteAssociation,
+  bulkCheckEmails,
   getInconclusiveWebsiteInvestigation,
 } from '../api/client'
 
@@ -38,6 +39,7 @@ function ReviewCard({
   onApprove,
   onReject,
   onDefer,
+  onVerify,
 }) {
   const [actionModal, setActionModal] = useState(null) // 'approve' | 'reject' | 'defer' | null
   const [reasonInput, setReasonInput] = useState('')
@@ -50,7 +52,11 @@ function ReviewCard({
   const isApproved = item.association_status === 'approved' || item.is_approved
   const isEvidenceBacked = sectionType === 'evidence_backed' && !isApproved
   const isOperatorReview = sectionType === 'operator_review' && !isApproved
-  const isUnsupported = sectionType === 'unsupported' || (item.is_quarantined && !isApproved)
+  const isUnsupported = sectionType === 'unsupported' && !isApproved
+  const isHardLocked = Boolean(
+    (item.is_quarantined && /government|\.gov|deletion|bounce|complaint|suppressed|unsubscribe/i.test(item.quarantine_reason || '')) ||
+    ['mismatched_source', 'invalid_format'].includes(item.association_status)
+  )
 
   const handleActionSubmit = (e) => {
     e.preventDefault()
@@ -91,7 +97,7 @@ function ReviewCard({
         <div className="min-w-0 flex-1">
           {/* Header Row */}
           <div className="flex flex-wrap items-center gap-2">
-            {!isUnsupported && onToggleSelect && (
+            {!isHardLocked && onToggleSelect && (
               <input
                 type="checkbox"
                 checked={selected}
@@ -229,8 +235,19 @@ function ReviewCard({
                 <X size={13} /> Revoke / Reject
               </button>
             </div>
-          ) : !isUnsupported ? (
+          ) : !isHardLocked ? (
             <>
+              {item.routeability_status !== 'valid' && onVerify && (
+                <button
+                  type="button"
+                  onClick={() => onVerify(item.id)}
+                  disabled={acting === item.id}
+                  className="btn-secondary flex-1 justify-center border border-sky-700/60 bg-sky-950/30 text-sky-300 hover:bg-sky-900/40 px-3 py-2 text-xs"
+                  title="Run DNS/MX email deliverability check"
+                >
+                  {acting === item.id ? <Loader2 size={13} className="animate-spin" /> : <ShieldCheck size={13} />} Verify Email
+                </button>
+              )}
               <button
                 type="button"
                 onClick={openApprove}
@@ -260,7 +277,7 @@ function ReviewCard({
             <div className="flex flex-col items-center justify-center p-2 text-center text-slate-500">
               <Lock size={16} className="mb-1 text-slate-600" />
               <span className="text-[11px] font-semibold">Excluded</span>
-              <span className="text-[10px] text-slate-600">Approval locked</span>
+              <span className="text-[10px] text-slate-600">Safety lock active</span>
             </div>
           )}
         </div>
@@ -373,8 +390,13 @@ export default function NoWebsiteReviewQueue() {
     })
   }
 
+  const isItemHardLocked = (i) => Boolean(
+    (i.is_quarantined && /government|\.gov|deletion|bounce|complaint|suppressed|unsubscribe/i.test(i.quarantine_reason || '')) ||
+    ['mismatched_source', 'invalid_format'].includes(i.association_status)
+  )
+
   const toggleSelectAll = (items) => {
-    const selectable = items.filter((i) => !i.is_quarantined || activeSection === 'approved')
+    const selectable = items.filter((i) => !isItemHardLocked(i) || activeSection === 'approved')
     const allSelected = selectable.length > 0 && selectable.every((i) => selectedIds.has(i.id))
     if (allSelected) {
       setSelectedIds(new Set())
@@ -498,6 +520,36 @@ export default function NoWebsiteReviewQueue() {
       await loadQueue()
     } catch (err) {
       showToast(err.response?.data?.detail || 'Deferral failed.', 'error')
+    } finally {
+      setActing(null)
+    }
+  }
+
+  const handleVerifyEmail = async (id) => {
+    setActing(id)
+    try {
+      const res = await bulkCheckEmails({ lead_ids: [id] })
+      const { valid_count = 0, failed_count = 0 } = res.data || {}
+      showToast(valid_count > 0 ? 'Email verified (valid MX).' : `Email check failed (${failed_count} failed).`, valid_count > 0 ? 'success' : 'error')
+      await loadQueue()
+    } catch (err) {
+      showToast(err.response?.data?.detail || 'Email verification failed.', 'error')
+    } finally {
+      setActing(null)
+    }
+  }
+
+  const handleBulkVerifySelected = async () => {
+    if (selectedIds.size === 0) return
+    const ids = Array.from(selectedIds)
+    setActing('bulk')
+    try {
+      const res = await bulkCheckEmails({ lead_ids: ids })
+      const { valid_count = 0, failed_count = 0 } = res.data || {}
+      showToast(`Verified ${ids.length} lead(s): ${valid_count} deliverable, ${failed_count} failed.`)
+      await loadQueue()
+    } catch (err) {
+      showToast(err.response?.data?.detail || 'Bulk verification failed.', 'error')
     } finally {
       setActing(null)
     }
@@ -737,6 +789,7 @@ export default function NoWebsiteReviewQueue() {
                       onApprove={handleApprove}
                       onReject={handleReject}
                       onDefer={handleDefer}
+                      onVerify={handleVerifyEmail}
                     />
                   ))}
                 </div>
@@ -792,6 +845,7 @@ export default function NoWebsiteReviewQueue() {
                       onApprove={handleApprove}
                       onReject={handleReject}
                       onDefer={handleDefer}
+                      onVerify={handleVerifyEmail}
                     />
                   ))}
                 </div>
@@ -847,6 +901,7 @@ export default function NoWebsiteReviewQueue() {
                       onApprove={handleApprove}
                       onReject={handleReject}
                       onDefer={handleDefer}
+                      onVerify={handleVerifyEmail}
                     />
                   ))}
                 </div>
@@ -866,6 +921,30 @@ export default function NoWebsiteReviewQueue() {
                 </p>
               </div>
 
+              {unsupportedItems.length > 0 && (
+                <div className="mb-3 flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/60 px-3.5 py-2 text-xs">
+                  <label className="flex items-center gap-2 cursor-pointer select-none text-slate-300 hover:text-white">
+                    <input
+                      type="checkbox"
+                      checked={
+                        unsupportedItems.filter((i) => !isItemHardLocked(i)).length > 0 &&
+                        unsupportedItems.filter((i) => !isItemHardLocked(i)).every((i) => selectedIds.has(i.id))
+                      }
+                      onChange={() => toggleSelectAll(unsupportedItems)}
+                      className="h-4 w-4 rounded border-slate-700 bg-slate-900 text-indigo-600 focus:ring-0 cursor-pointer"
+                    />
+                    <span className="font-medium">
+                      Select All Reviewable ({unsupportedItems.filter((i) => !isItemHardLocked(i)).length} of {unsupportedItems.length})
+                    </span>
+                  </label>
+                  {selectedIds.size > 0 && (
+                    <span className="text-[11px] text-indigo-400 font-medium">
+                      {unsupportedItems.filter((i) => selectedIds.has(i.id)).length} selected
+                    </span>
+                  )}
+                </div>
+              )}
+
               {unsupportedItems.length === 0 ? (
                 <div className="card border-slate-800 p-8 text-center text-slate-400">
                   No unsupported excluded records to display.
@@ -878,11 +957,12 @@ export default function NoWebsiteReviewQueue() {
                       item={item}
                       sectionType="unsupported"
                       acting={acting}
-                      selected={false}
-                      onToggleSelect={null}
+                      selected={selectedIds.has(item.id)}
+                      onToggleSelect={toggleSelect}
                       onApprove={handleApprove}
                       onReject={handleReject}
                       onDefer={handleDefer}
+                      onVerify={handleVerifyEmail}
                     />
                   ))}
                 </div>
@@ -904,6 +984,15 @@ export default function NoWebsiteReviewQueue() {
             </span>
           </div>
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleBulkVerifySelected}
+              disabled={acting === 'bulk'}
+              className="btn-secondary flex items-center gap-1.5 border border-sky-700/60 bg-sky-950/40 px-3 py-1.5 text-xs text-sky-200 hover:bg-sky-900/60"
+            >
+              {acting === 'bulk' ? <Loader2 size={13} className="animate-spin" /> : <ShieldCheck size={13} />}
+              Bulk Verify ({selectedIds.size})
+            </button>
             {activeSection !== 'approved' && (
               <button
                 type="button"

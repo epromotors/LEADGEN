@@ -547,18 +547,26 @@ def test_valid_website_with_no_findings_blocked_from_fabricated_pitch():
 
 
 def test_matching_domain_cannot_bypass_association_approval():
-    """Rejected or unverified email association cannot be bypassed merely because email domain matches website."""
+    """Matching domain with valid MX is valid to send under simplified domain rules; differing custom unverified domain stays blocked."""
     lead = _make_test_lead(
         website="https://acmeholding.com",
         email="ceo@acmeholding.com",  # domain matches website exactly!
-        association_status="external_domain_review",  # pending review
+        association_status="external_domain_review",
     )
     audit = _make_test_audit(lead.id)
     eval_res = evaluate_lead_campaign_eligibility(lead, CampaignType.VALID_WEBSITE_SEO, audit=audit)
+    assert eval_res.is_sendable is True
+    assert eval_res.email_sendability == EmailSendabilityClassification.ELIGIBLE
 
-    assert eval_res.is_sendable is False
-    assert eval_res.email_sendability == EmailSendabilityClassification.UNVERIFIED_ASSOCIATION
-    assert "association" in eval_res.exclusion_reason.lower()
+    # Differing unverified non-free domain remains blocked until verified/cleared
+    lead_diff = _make_test_lead(
+        website="https://acmeholding.com",
+        email="ceo@othercorp.com",
+        association_status="external_domain_review",
+    )
+    eval_diff = evaluate_lead_campaign_eligibility(lead_diff, CampaignType.VALID_WEBSITE_SEO, audit=audit)
+    assert eval_diff.is_sendable is False
+    assert eval_diff.email_sendability == EmailSendabilityClassification.UNVERIFIED_ASSOCIATION
 
 
 def test_leads_with_same_company_name_different_domains_remain_isolated():
@@ -761,7 +769,7 @@ def test_audience_breakdown_per_lead_details_and_eligibility_alignment():
     leads = [lead_custom, lead_gmail, lead_quarantined]
     leads_with_audits = [(lead, None) for lead in leads]  # No completed audits
 
-    # 1. Generic first contact: custom domain is eligible without audit; gmail & quarantined are not
+    # 1. Generic first contact: custom matched domain & valid free email are eligible without audit; quarantined is not
     breakdown_generic = get_audience_breakdown(leads_with_audits, CampaignType.GENERIC_FIRST_CONTACT)
     assert "lead_details" in breakdown_generic
     details_g = breakdown_generic["lead_details"]
@@ -771,8 +779,8 @@ def test_audience_breakdown_per_lead_details_and_eligibility_alignment():
     assert details_g[str(lead_custom.id)]["sendability_classification"] == "eligible"
 
     assert str(lead_gmail.id) in details_g
-    assert details_g[str(lead_gmail.id)]["is_eligible"] is False
-    assert "public provider" in details_g[str(lead_gmail.id)]["exclusion_reason"].lower() or "demo" in details_g[str(lead_gmail.id)]["exclusion_reason"].lower()
+    assert details_g[str(lead_gmail.id)]["is_eligible"] is True
+    assert details_g[str(lead_gmail.id)]["sendability_classification"] == "eligible"
 
     assert str(lead_quarantined.id) in details_g
     assert details_g[str(lead_quarantined.id)]["is_eligible"] is False

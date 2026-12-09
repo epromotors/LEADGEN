@@ -274,7 +274,7 @@ def get_origin(url: str) -> str:
 
 def get_domain(url: str) -> str:
     parsed = urllib.parse.urlparse(url)
-    return parsed.netloc.lstrip("www.")
+    return parsed.netloc.lower().removeprefix("www.")
 
 
 def fetch_page(url: str, session: requests.Session) -> dict:

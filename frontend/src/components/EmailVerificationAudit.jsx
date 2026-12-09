@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   Mail, ShieldCheck, ShieldAlert, CheckCircle2, XCircle, AlertTriangle,
   RefreshCw, Search, X, Check, ArrowRight, Eye, Shield, HelpCircle,
@@ -21,6 +21,7 @@ import {
   deleteLeadFromDB,
   bulkPromoteLeads,
   bulkDeleteLeadsFromDB,
+  resolveAllStuckLeads,
 } from '../api/client'
 
 const STATUS_CONFIG = {
@@ -54,9 +55,12 @@ function AssociationBadge({ status }) {
 export default function EmailVerificationAudit() {
   const [activeView, setActiveView] = useState('active') // 'active' | 'quarantined'
   const [statusFilter, setStatusFilter] = useState('all')
+  const [websiteFilter, setWebsiteFilter] = useState('all')
   const [searchQuery, setSearchQuery] = useState('')
+  const [debouncedSearch, setDebouncedSearch] = useState('')
   const [page, setPage] = useState(1)
   const pageSize = 50
+  const bulkPollInFlightRef = useRef(false)
 
   const [stats, setStats] = useState(null)
   const [leads, setLeads] = useState([])
@@ -77,6 +81,7 @@ export default function EmailVerificationAudit() {
   const [approvalReason, setApprovalReason] = useState('')
   const [submittingApproval, setSubmittingApproval] = useState(false)
   const [bulkApproving, setBulkApproving] = useState(false)
+  const [resolvingStuck, setResolvingStuck] = useState(false)
 
   // Bulk progress
   const [bulkProgress, setBulkProgress] = useState(null)
@@ -99,7 +104,8 @@ export default function EmailVerificationAudit() {
       const res = await getEmailVerificationLeads({
         view: activeView,
         status: statusFilter !== 'all' ? statusFilter : undefined,
-        search: searchQuery.trim() || undefined,
+        website_filter: websiteFilter !== 'all' ? websiteFilter : undefined,
+        search: debouncedSearch.trim() || undefined,
         page,
         page_size: pageSize,
       })
@@ -120,18 +126,26 @@ export default function EmailVerificationAudit() {
   }, [])
 
   useEffect(() => {
+    const timer = setTimeout(() => setDebouncedSearch(searchQuery), 300)
+    return () => clearTimeout(timer)
+  }, [searchQuery])
+
+  useEffect(() => {
     setPage(1)
-  }, [activeView, statusFilter, searchQuery])
+  }, [activeView, statusFilter, websiteFilter, debouncedSearch])
 
   useEffect(() => {
     loadLeads()
-  }, [activeView, statusFilter, searchQuery, page])
+  }, [activeView, statusFilter, websiteFilter, debouncedSearch, page])
 
   // Poll bulk progress reactively whenever a job is running
   useEffect(() => {
     if (!bulkProgress?.is_running) return
 
     const interval = setInterval(async () => {
+      if (typeof document !== 'undefined' && document.hidden) return
+      if (bulkPollInFlightRef.current) return
+      bulkPollInFlightRef.current = true
       try {
         const res = await getEmailVerificationProgress()
         const data = res.data
@@ -147,6 +161,8 @@ export default function EmailVerificationAudit() {
         }
       } catch {
         // ignore
+      } finally {
+        bulkPollInFlightRef.current = false
       }
     }, 1500)
 
@@ -250,6 +266,25 @@ export default function EmailVerificationAudit() {
       loadLeads()
     } catch {
       toast.error('Failed to cancel job')
+    }
+  }
+
+  async function handleResolveAllStuck() {
+    if (resolvingStuck) return
+    setResolvingStuck(true)
+    const t = toast.loading('Verifying & routing all pending/review/mismatched leads…')
+    try {
+      const res = await resolveAllStuckLeads()
+      const d = res.data || {}
+      toast.success(
+        `Activated ${d.activated_count ?? 0} lead(s): ${d.free_email_activated ?? 0} free email, ${d.same_domain_activated ?? 0} same domain, ${d.diff_domain_moved_to_no_website ?? 0} moved to No-Website Design.`,
+        { id: t, duration: 7000 }
+      )
+      await Promise.all([loadStats(), loadLeads()])
+    } catch (err) {
+      toast.error(err.response?.data?.detail || 'Failed to activate stuck leads', { id: t })
+    } finally {
+      setResolvingStuck(false)
     }
   }
 
@@ -391,6 +426,30 @@ export default function EmailVerificationAudit() {
       await Promise.all([loadStats(), loadLeads()])
     } catch (err) {
       toast.error(err.response?.data?.detail || 'Bulk promotion failed')
+    } finally {
+      setBulkActionRunning(false)
+    }
+  }
+
+  async function handleApproveVisiblePublicProvider() {
+    if (!leads.length || bulkActionRunning) return
+    const ids = leads.map((l) => l.id)
+    if (!window.confirm(`Approve all ${ids.length} visible public-provider lead(s) on this page as valid & ready to send?`)) return
+    setBulkActionRunning(true)
+    try {
+      const res = await bulkPromoteLeads({
+        lead_ids: ids,
+        reason: 'Operator approved valid public-provider emails as ready to send',
+      })
+      const { promoted_count = 0, failed_count = 0 } = res.data
+      toast.success(
+        `Approved ${promoted_count} public-provider lead(s) to Active Sendable${failed_count ? ` (${failed_count} failed MX check)` : ''}.`,
+        { duration: 6000 }
+      )
+      setSelectedIds(new Set())
+      await Promise.all([loadStats(), loadLeads()])
+    } catch (err) {
+      toast.error(err.response?.data?.detail || 'Public-provider bulk approval failed')
     } finally {
       setBulkActionRunning(false)
     }
@@ -709,7 +768,16 @@ export default function EmailVerificationAudit() {
                 ({stats?.unverified_active ?? 0} active · {stats?.unverified_quarantined ?? 0} quarantined)
               </span>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={handleResolveAllStuck}
+                disabled={resolvingStuck}
+                className="btn-primary py-1.5 px-3 text-xs font-semibold flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-500 text-white"
+                title="Verify MX & activate all pending/review leads: free emails valid, same-domain valid, different-domain moved to no_website_design (website stripped)"
+              >
+                <Sparkles size={14} className={resolvingStuck ? 'animate-spin' : ''} />
+                {resolvingStuck ? 'Activating All...' : 'Activate All Stuck Leads'}
+              </button>
               <button
                 onClick={() => {
                   setBulkReverifyReport(null)
@@ -808,6 +876,17 @@ export default function EmailVerificationAudit() {
           </div>
 
           <select
+            value={websiteFilter}
+            onChange={(e) => setWebsiteFilter(e.target.value)}
+            className="input py-1 px-2.5 text-xs bg-slate-950 border-slate-700 text-white"
+            title="Filter by whether lead has a business website"
+          >
+            <option value="all">All Websites</option>
+            <option value="no_website">No Website Only</option>
+            <option value="has_website">Has Website Only</option>
+          </select>
+
+          <select
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
             className="input py-1 px-2.5 text-xs bg-slate-950 border-slate-700 text-white"
@@ -869,14 +948,14 @@ export default function EmailVerificationAudit() {
               {activeView === 'quarantined' ? 'Bulk Re-verify' : 'Bulk Verify'}
             </button>
             {/* Promote to Sendable */}
-            {(activeView === 'corporate_review' || activeView === 'demo_only' || activeView === 'quarantined') && (
+            {(activeView === 'corporate_review' || activeView === 'demo_only' || activeView === 'unverified' || activeView === 'quarantined') && (
               <button
                 onClick={handleBulkPromoteSelected}
                 disabled={bulkActionRunning}
                 className="flex items-center gap-1.5 py-1.5 px-3 rounded text-[11px] font-semibold bg-emerald-700 hover:bg-emerald-600 text-white border border-emerald-600 transition-colors disabled:opacity-50"
               >
                 {bulkActionRunning ? <RefreshCw size={12} className="animate-spin" /> : <ArrowUpCircle size={12} />}
-                Bulk Promote to Sendable
+                Bulk Approve &amp; Ready
               </button>
             )}
             {/* Delete */}
@@ -894,12 +973,25 @@ export default function EmailVerificationAudit() {
 
       {/* Tab hint banners (only when nothing selected) */}
       {!someSelected && activeView === 'demo_only' && (
-        <div className="flex items-start gap-3 rounded-lg border border-indigo-800/50 bg-indigo-950/20 px-4 py-2.5">
-          <Sparkles size={14} className="text-indigo-400 mt-0.5 shrink-0" />
-          <p className="text-xs text-slate-300 leading-relaxed">
-            <strong className="text-indigo-300">Demo-Only:</strong> verified public-provider emails pending assignment.
-            Select rows to <strong className="text-emerald-300">Bulk Promote</strong> or <strong className="text-rose-300">Bulk Delete</strong>, or use per-row actions.
-          </p>
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 rounded-lg border border-indigo-800/50 bg-indigo-950/20 px-4 py-2.5">
+          <div className="flex items-start gap-3">
+            <Sparkles size={14} className="text-indigo-400 mt-0.5 shrink-0" />
+            <p className="text-xs text-slate-300 leading-relaxed">
+              <strong className="text-indigo-300">Demo-Only (Public-Provider Emails):</strong> valid Gmail/Yahoo/Outlook addresses.
+              Use <strong className="text-emerald-300">Approve &amp; Ready</strong> to verify MX and mark them ready to send in any campaign (including No-Website Design).
+            </p>
+          </div>
+          {leads.length > 0 && (
+            <button
+              type="button"
+              onClick={handleApproveVisiblePublicProvider}
+              disabled={bulkActionRunning || loading}
+              className="btn-primary shrink-0 py-1.5 px-3 text-xs font-semibold bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50"
+            >
+              {bulkActionRunning ? <RefreshCw size={13} className="inline mr-1.5 animate-spin" /> : <CheckCircle2 size={13} className="inline mr-1.5" />}
+              Approve All on Page ({leads.length})
+            </button>
+          )}
         </div>
       )}
       {!someSelected && activeView === 'quarantined' && (
@@ -920,11 +1012,22 @@ export default function EmailVerificationAudit() {
         </div>
       )}
       {!someSelected && activeView === 'unverified' && (
-        <div className="flex items-start gap-3 rounded-lg border border-sky-800/50 bg-sky-950/20 px-4 py-2.5">
-          <Clock size={14} className="text-sky-400 mt-0.5 shrink-0" />
-          <p className="text-xs text-slate-300 leading-relaxed">
-            <strong className="text-sky-300">Pending Verification:</strong> select rows to <strong className="text-sky-300">Bulk Verify</strong> and assign to the right segment, or <strong className="text-rose-300">Bulk Delete</strong> entries you don&apos;t need.
-          </p>
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 rounded-lg border border-sky-800/50 bg-sky-950/20 px-4 py-2.5">
+          <div className="flex items-start gap-3">
+            <Clock size={14} className="text-sky-400 mt-0.5 shrink-0" />
+            <p className="text-xs text-slate-300 leading-relaxed">
+              <strong className="text-sky-300">Pending Verification:</strong> free emails &amp; same-domain emails verify as Ready to Send; different-domain mismatches strip old website data and move to <strong className="text-emerald-300">No-Website Design</strong>.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleResolveAllStuck}
+            disabled={resolvingStuck}
+            className="btn-primary shrink-0 py-1.5 px-3 text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white"
+          >
+            <Sparkles size={13} className={`inline mr-1.5 ${resolvingStuck ? 'animate-spin' : ''}`} />
+            {resolvingStuck ? 'Activating...' : 'Activate All Pending & Stuck'}
+          </button>
         </div>
       )}
 
@@ -1153,13 +1256,13 @@ export default function EmailVerificationAudit() {
                               <button
                                 onClick={() => handlePromoteToSendable(lead)}
                                 disabled={promotingId === lead.id}
-                                className="py-1 px-2 rounded text-[11px] font-semibold bg-indigo-700 hover:bg-indigo-600 text-white border border-indigo-600 transition-colors"
-                                title="Verify email and promote to Active Sendable segment"
+                                className="py-1 px-2 rounded text-[11px] font-semibold bg-emerald-700 hover:bg-emerald-600 text-white border border-emerald-600 transition-colors"
+                                title="Verify MX & approve public-provider email as Ready to Send"
                               >
                                 {promotingId === lead.id
                                   ? <RefreshCw size={12} className="animate-spin inline mr-1" />
                                   : <ArrowUpCircle size={12} className="inline mr-1" />}
-                                Promote
+                                Approve &amp; Ready
                               </button>
                             </>
                           ) : activeView === 'quarantined' ? (
@@ -1190,16 +1293,31 @@ export default function EmailVerificationAudit() {
                             </>
                           ) : (
                             /* active (unverified / active views) */
-                            <button
-                              onClick={() => handleVerifyLead(lead.id, false)}
-                              disabled={verifyingId === lead.id}
-                              className="btn-primary py-1 px-2 text-[11px]"
-                            >
-                              {verifyingId === lead.id
-                                ? <RefreshCw size={12} className="animate-spin inline mr-1" />
-                                : <Play size={12} className="inline mr-1" />}
-                              Verify
-                            </button>
+                            <>
+                              <button
+                                onClick={() => handleVerifyLead(lead.id, false)}
+                                disabled={verifyingId === lead.id}
+                                className="btn-primary py-1 px-2 text-[11px]"
+                              >
+                                {verifyingId === lead.id
+                                  ? <RefreshCw size={12} className="animate-spin inline mr-1" />
+                                  : <Play size={12} className="inline mr-1" />}
+                                Verify
+                              </button>
+                              {activeView === 'unverified' && (
+                                <button
+                                  onClick={() => handlePromoteToSendable(lead)}
+                                  disabled={promotingId === lead.id}
+                                  className="py-1 px-2 rounded text-[11px] font-semibold bg-emerald-700 hover:bg-emerald-600 text-white border border-emerald-600 transition-colors"
+                                  title="Verify MX and approve association as Ready to Send"
+                                >
+                                  {promotingId === lead.id
+                                    ? <RefreshCw size={12} className="animate-spin inline mr-1" />
+                                    : <ArrowUpCircle size={12} className="inline mr-1" />}
+                                  Verify &amp; Ready
+                                </button>
+                              )}
+                            </>
                           )}
 
                           {/* ── Delete from DB (all tabs) ── */}

@@ -1,0 +1,76 @@
+# ====================================================================
+# MASTER LOCATIONS LIST (LOCAL INDIA + GLOBAL REGIONS)
+# Format: REGION:City Name
+# ====================================================================
+
+[CITIES]
+# ── LOCAL: INDIA (Metro Cities, Tier-2 Cities & Industrial Hubs) ──
+IN:Delhi
+IN:Mumbai
+IN:Bangalore
+IN:Hyderabad
+IN:Chennai
+IN:Pune
+IN:Ahmedabad
+IN:Surat
+IN:Jaipur
+IN:Lucknow
+IN:Meerut
+IN:Noida
+IN:Gurgaon
+IN:Faridabad
+IN:Ghaziabad
+IN:Kanpur
+IN:Nagpur
+IN:Indore
+IN:Bhopal
+IN:Patna
+IN:Vadodara
+IN:Coimbatore
+IN:Visakhapatnam
+IN:Manesar
+IN:Bhiwadi
+IN:Neemrana
+IN:Vapi
+IN:Ankleshwar
+IN:Sanand
+IN:Hosur
+IN:Sriperumbudur
+IN:Chakan
+IN:MIDC Pune
+IN:Peenya Bangalore
+IN:Kolkata
+IN:Chandigarh
+IN:Ludhiana
+IN:Amritsar
+IN:Jalandhar
+IN:Dehradun
+IN:Haridwar
+IN:Roorkee
+IN:Haldwani
+IN:Rudrapur
+IN:Agra
+IN:Varanasi
+IN:Prayagraj
+IN:Bareilly
+IN:Moradabad
+IN:Aligarh
+IN:Saharanpur
+IN:Gorakhpur
+IN:Udaipur
+IN:Jodhpur
+IN:Kota
+IN:Ajmer
+IN:Rajkot
+IN:Bharuch
+IN:Gandhinagar
+IN:Jamnagar
+IN:Morbi
+IN:Nashik
+IN:Aurangabad
+IN:Thane
+IN:Navi Mumbai
+IN:Kolhapur
+IN:Solapur
+IN:Raipur
+IN:R

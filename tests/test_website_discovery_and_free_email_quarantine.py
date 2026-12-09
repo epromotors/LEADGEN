@@ -392,7 +392,7 @@ def test_public_provider_with_insufficient_evidence_remains_pending_not_quaranti
     assert sendable is False
     assert "without verified domain ownership" not in reason.lower()
 
-    # Lead should NOT be quarantined solely for this
+    # Lead should NOT be quarantined solely for this; valid free/public email is eligible
     lead = Lead(
         id=uuid.uuid4(),
         business_name="Unrelated Business",
@@ -402,7 +402,7 @@ def test_public_provider_with_insufficient_evidence_remains_pending_not_quaranti
         is_quarantined=False,
     )
     sendability = classify_email_sendability(lead)
-    assert sendability == EmailSendabilityClassification.UNVERIFIED_ASSOCIATION
+    assert sendability == EmailSendabilityClassification.ELIGIBLE
 
 
 def test_truly_invalid_address_remains_blocked():
@@ -617,11 +617,11 @@ def test_synthetic_campaign_audience_preview_and_reasons():
             is_quarantined=True,
             quarantine_reason="Invalid email syntax",
         ),
-        # 6. Unsupported business association (awaiting review/unverified)
+        # 6. Unsupported business association (unverified custom domain differing from website)
         Lead(
             id=uuid.uuid4(),
             business_name="Uncorroborated Co",
-            email="someguy@gmail.com",
+            email="someguy@unrelatedcustom.example",
             website="",
             website_association_status="no_website",
             email_verification_status="valid",
@@ -734,14 +734,13 @@ def test_routeability_verification_clears_obsolete_public_provider_quarantine_wh
     assert lead.is_quarantined is False
     assert lead.quarantine_reason is None
 
-    # Verify: Association status is NOT bypassed; remains unverified_association
+    # Verify: Association status preserved until verified/approved
     assert lead.email_business_association_status == EmailAssociationStatus.UNVERIFIED_ASSOCIATION.value
 
-    # Verify: Campaign eligibility service still BLOCKS the lead from sending
+    # Verify: Valid free/public-provider email is now immediately eligible for NO_WEBSITE_DESIGN
     eligibility = evaluate_lead_campaign_eligibility(lead, campaign_type=CampaignType.NO_WEBSITE_DESIGN)
-    assert eligibility.is_eligible is False
-    assert eligibility.email_sendability == EmailSendabilityClassification.UNVERIFIED_ASSOCIATION
-    assert "association status is unverified" in eligibility.exclusion_reason.lower()
+    assert eligibility.is_eligible is True
+    assert eligibility.email_sendability == EmailSendabilityClassification.ELIGIBLE
 
     # 3. Now simulate operator reviewing and approving the association
     lead.email_business_association_status = EmailAssociationStatus.APPROVED.value

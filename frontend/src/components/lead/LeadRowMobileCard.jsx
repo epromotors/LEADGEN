@@ -1,6 +1,6 @@
 import React from 'react'
 import { Link } from 'react-router-dom'
-import { Globe, Pencil, Search, Trash2, ArrowRight, AlertTriangle } from 'lucide-react'
+import { Globe, Pencil, Search, Trash2, ArrowRight, AlertTriangle, ShieldCheck } from 'lucide-react'
 import {
   LifecycleBadge,
   VerificationBadge,
@@ -15,6 +15,7 @@ export default function LeadRowMobileCard({
   onToggleSelect,
   onEdit,
   onAudit,
+  onVerifyReady,
   onDelete,
   isAuditing,
 }) {
@@ -113,6 +114,15 @@ export default function LeadRowMobileCard({
         </span>
 
         <div className="flex items-center gap-1.5">
+          {onVerifyReady && lead.email && (lead.email_verification_status !== 'valid' || !['matched', 'approved'].includes(lead.email_business_association_status) || lead.is_quarantined) && (
+            <button
+              onClick={() => onVerifyReady(lead)}
+              className="p-1.5 text-emerald-300 hover:text-white rounded bg-emerald-950/40 hover:bg-emerald-900/60"
+              title="Verify & approve email for campaigns"
+            >
+              <ShieldCheck size={13} />
+            </button>
+          )}
           <button
             onClick={() => onEdit(lead)}
             className="p-1.5 text-slate-300 hover:text-white rounded bg-slate-800 hover:bg-slate-700"

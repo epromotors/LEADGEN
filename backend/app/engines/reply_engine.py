@@ -529,6 +529,39 @@ async def apply_ai_plan(
     # Commit is done by the caller (process_replies loop)
 
 
+# ── Live Sync Progress State ──────────────────────────────────────────────────
+
+_SYNC_LOCK = asyncio.Lock()
+_SYNC_STATE: dict = {
+    "running": False,
+    "phase": "idle",
+    "fetched": 0,
+    "processed": 0,
+    "stats": None,
+    "error": None,
+    "started_at": None,
+    "finished_at": None,
+}
+
+
+def get_sync_status() -> dict:
+    """Return a shallow copy of current IMAP reply sync progress."""
+    return dict(_SYNC_STATE)
+
+
+def mark_sync_queued() -> None:
+    """Mark sync running right before BackgroundTasks begins so polls see it immediately."""
+    _SYNC_STATE.update({
+        "running": True,
+        "phase": "connecting_imap",
+        "fetched": 0,
+        "processed": 0,
+        "error": None,
+        "started_at": datetime.now(timezone.utc).isoformat(),
+        "finished_at": None,
+    })
+
+
 # ── Main processor ────────────────────────────────────────────────────────────
 
 async def process_replies() -> dict:
@@ -553,193 +586,230 @@ async def process_replies() -> dict:
         "ai_review":     0,
     }
 
-    try:
-        emails = await asyncio.to_thread(fetch_unseen_emails)
-    except Exception as e:
-        logger.error(f"[reply_engine] fetch_unseen_emails failed: {e}")
-        stats["errors"] += 1
-        raise
-
-    stats["fetched"] = len(emails)
-
-    async with AsyncSessionLocal() as db:
-        for em in emails:
+    async with _SYNC_LOCK:
+        _SYNC_STATE.update({
+            "running": True,
+            "phase": "connecting_imap",
+            "fetched": 0,
+            "processed": 0,
+            "error": None,
+            "started_at": _SYNC_STATE.get("started_at") or datetime.now(timezone.utc).isoformat(),
+            "finished_at": None,
+        })
+        try:
             try:
-                subject   = em["subject"]
-                from_addr = em["from_addr"]
-                body      = em["body"]
-                snippet   = em["snippet"]
-                headers   = em["headers"]
-                raw_msg   = em.get("msg")   # email.message.Message — present from Phase 3+
-                now       = datetime.now(timezone.utc)
+                emails = await asyncio.to_thread(fetch_unseen_emails)
+            except Exception as e:
+                logger.error(f"[reply_engine] fetch_unseen_emails failed: {e}")
+                stats["errors"] += 1
+                _SYNC_STATE.update({
+                    "running": False,
+                    "phase": "error",
+                    "error": str(e),
+                    "finished_at": datetime.now(timezone.utc).isoformat(),
+                })
+                raise
 
-                ai_mode = getattr(settings, "REPLY_AI_MODE", "off")
+            stats["fetched"] = len(emails)
+            _SYNC_STATE["fetched"] = len(emails)
+            _SYNC_STATE["phase"] = "classifying" if emails else "done"
 
-                # ── AI path (shadow or on) ────────────────────────────────────
-                if ai_mode in ("shadow", "on") and raw_msg is not None:
+            async with AsyncSessionLocal() as db:
+                for idx, em in enumerate(emails):
                     try:
-                        from app.engines.ai_reply_classifier import (
-                            classify_reply as ai_classify,
-                            plan_actions,
-                        )
-                        # Blocking HTTP call to Ollama — must NOT run on the event loop
-                        ai_result = await asyncio.to_thread(
-                            ai_classify,
-                            raw_msg,
-                            {"subject": subject, "segment": getattr(settings, "DEFAULT_SEGMENT", "")},
-                        )
-                        ai_plan = plan_actions(ai_result)
+                        subject   = em["subject"]
+                        from_addr = em["from_addr"]
+                        body      = em["body"]
+                        snippet   = em["snippet"]
+                        headers   = em["headers"]
+                        raw_msg   = em.get("msg")   # email.message.Message — present from Phase 3+
+                        now       = datetime.now(timezone.utc)
 
+                        ai_mode = getattr(settings, "REPLY_AI_MODE", "off")
+
+                        # ── AI path (shadow or on) ────────────────────────────────────
+                        if ai_mode in ("shadow", "on") and raw_msg is not None:
+                            try:
+                                from app.engines.ai_reply_classifier import (
+                                    classify_reply as ai_classify,
+                                    plan_actions,
+                                )
+                                # Blocking HTTP call to Ollama — must NOT run on the event loop
+                                ai_result = await asyncio.to_thread(
+                                    ai_classify,
+                                    raw_msg,
+                                    {"subject": subject, "segment": getattr(settings, "DEFAULT_SEGMENT", "")},
+                                )
+                                ai_plan = plan_actions(ai_result)
+
+                                logger.info(
+                                    "[reply_engine/ai:%s] %s | %s (conf=%.2f src=%s needs_review=%s) | '%s'",
+                                    ai_mode, from_addr, ai_result.category.value,
+                                    ai_result.confidence, ai_result.source,
+                                    ai_result.needs_review, subject[:60],
+                                )
+
+                                # Determine target email for lead lookup
+                                if ai_result.bounced_recipient:
+                                    target_email = ai_result.bounced_recipient
+                                elif ai_plan["reply_type"] == "bounce":
+                                    target_email = _extract_original_to(headers, body) or from_addr
+                                else:
+                                    target_email = from_addr
+
+                                if ai_mode == "shadow":
+                                    # Shadow: log to activity_log only — zero DB state changes
+                                    lead = await _find_lead_by_email(db, target_email)
+                                    shadow_log = ActivityLog(
+                                        event_type=f"shadow_{ai_plan['event']}",
+                                        lead_id=lead.id if lead else None,
+                                        message=(
+                                            f"[SHADOW/{ai_result.source}] {ai_result.category.value} "
+                                            f"conf={ai_result.confidence:.2f} needs_review={ai_result.needs_review} "
+                                            f"| {target_email} | {ai_result.reasoning[:80]}"
+                                        ),
+                                    )
+                                    db.add(shadow_log)
+                                    try:
+                                        await db.commit()
+                                    except Exception as commit_err:
+                                        await db.rollback()
+                                        logger.warning("[reply_engine/shadow] commit failed: %s", commit_err)
+                                    stats["ai_classified"] += 1
+                                    if ai_result.needs_review:
+                                        stats["ai_review"] += 1
+                                    # Fall through to legacy path below
+
+                                else:  # ai_mode == "on"
+                                    lead = await _find_lead_by_email(db, target_email)
+                                    try:
+                                        await apply_ai_plan(
+                                            db=db, lead=lead, result=ai_result,
+                                            plan=ai_plan, now=now,
+                                            target_email=target_email, snippet=snippet,
+                                        )
+                                        await db.commit()
+                                    except Exception as apply_err:
+                                        await db.rollback()
+                                        logger.error(
+                                            "[reply_engine/ai] apply_ai_plan failed for %s: %s — falling back to legacy",
+                                            target_email, apply_err,
+                                        )
+                                        # Fall through to legacy path
+                                    else:
+                                        # AI path succeeded — update stats and move on
+                                        stats["ai_classified"] += 1
+                                        if ai_result.needs_review:
+                                            stats["ai_review"] += 1
+                                        cat = ai_result.category.value
+                                        if cat in ("hot_interest", "question"):
+                                            stats["positive"] += 1
+                                        elif cat in ("hard_bounce",):
+                                            stats["deleted"] += 1
+                                        elif cat in ("soft_bounce", "out_of_office"):
+                                            stats["soft_bounce"] += 1
+                                        elif cat in ("unsubscribe", "complaint", "not_interested"):
+                                            stats["deleted"] += (1 if ai_plan["purge_lead"] else 0)
+                                            stats["other"]   += (0 if ai_plan["purge_lead"] else 1)
+                                        else:
+                                            stats["other"] += 1
+                                        continue   # skip legacy path entirely
+
+                            except Exception as ai_err:
+                                logger.warning(
+                                    "[reply_engine/ai] classifier raised unexpectedly for %s: %s — using legacy",
+                                    from_addr, ai_err,
+                                )
+                                # Fall through to legacy path
+
+                        # ── Legacy path (always runs when mode=off; fallback when AI fails) ──
+                        reply_type, tier_tag = classify_reply_with_tag(subject, body, from_addr)
                         logger.info(
-                            "[reply_engine/ai:%s] %s | %s (conf=%.2f src=%s needs_review=%s) | '%s'",
-                            ai_mode, from_addr, ai_result.category.value,
-                            ai_result.confidence, ai_result.source,
-                            ai_result.needs_review, subject[:60],
+                            f"[reply_engine] {from_addr} | {reply_type.upper()}"
+                            + (f" [{tier_tag}]" if tier_tag else "")
+                            + f" | '{subject[:60]}'"
                         )
 
-                        # Determine target email for lead lookup
-                        if ai_result.bounced_recipient:
-                            target_email = ai_result.bounced_recipient
-                        elif ai_plan["reply_type"] == "bounce":
+                        # For bounces: match by original recipient, not from_addr
+                        if reply_type == "bounce":
                             target_email = _extract_original_to(headers, body) or from_addr
                         else:
                             target_email = from_addr
 
-                        if ai_mode == "shadow":
-                            # Shadow: log to activity_log only — zero DB state changes
-                            lead = await _find_lead_by_email(db, target_email)
-                            shadow_log = ActivityLog(
-                                event_type=f"shadow_{ai_plan['event']}",
-                                lead_id=lead.id if lead else None,
-                                message=(
-                                    f"[SHADOW/{ai_result.source}] {ai_result.category.value} "
-                                    f"conf={ai_result.confidence:.2f} needs_review={ai_result.needs_review} "
-                                    f"| {target_email} | {ai_result.reasoning[:80]}"
-                                ),
-                            )
-                            db.add(shadow_log)
-                            try:
-                                await db.commit()
-                            except Exception as commit_err:
-                                await db.rollback()
-                                logger.warning("[reply_engine/shadow] commit failed: %s", commit_err)
-                            stats["ai_classified"] += 1
-                            if ai_result.needs_review:
-                                stats["ai_review"] += 1
-                            # Fall through to legacy path below
+                        lead = await _find_lead_by_email(db, target_email)
 
-                        else:  # ai_mode == "on"
-                            lead = await _find_lead_by_email(db, target_email)
-                            try:
-                                await apply_ai_plan(
-                                    db=db, lead=lead, result=ai_result,
-                                    plan=ai_plan, now=now,
-                                    target_email=target_email, snippet=snippet,
-                                )
-                                await db.commit()
-                            except Exception as apply_err:
-                                await db.rollback()
-                                logger.error(
-                                    "[reply_engine/ai] apply_ai_plan failed for %s: %s — falling back to legacy",
-                                    target_email, apply_err,
-                                )
-                                # Fall through to legacy path
+                        # Also check suppression_service classification for unsubscribe / opt-out intent
+                        from app.services.suppression_service import classify_reply as check_reply_intent, suppress_email
+                        if reply_type not in ("stop", "bounce") and check_reply_intent(f"{subject}\n{body}") == "unsubscribe":
+                            reply_type = "stop"
+
+                        if reply_type == "positive":
+                            if lead:
+                                await _mark_converted(db, lead, snippet, "positive", tier_tag=tier_tag)
+                                stats["positive"] += 1
                             else:
-                                # AI path succeeded — update stats and move on
-                                stats["ai_classified"] += 1
-                                if ai_result.needs_review:
-                                    stats["ai_review"] += 1
-                                cat = ai_result.category.value
-                                if cat in ("hot_interest", "question"):
-                                    stats["positive"] += 1
-                                elif cat in ("hard_bounce",):
-                                    stats["deleted"] += 1
-                                elif cat in ("soft_bounce", "out_of_office"):
-                                    stats["soft_bounce"] += 1
-                                elif cat in ("unsubscribe", "complaint", "not_interested"):
-                                    stats["deleted"] += (1 if ai_plan["purge_lead"] else 0)
-                                    stats["other"]   += (0 if ai_plan["purge_lead"] else 1)
-                                else:
-                                    stats["other"] += 1
-                                continue   # skip legacy path entirely
+                                logger.debug(f"[reply_engine] Positive reply but no lead found for {target_email}")
+                                stats["other"] += 1
 
-                    except Exception as ai_err:
-                        logger.warning(
-                            "[reply_engine/ai] classifier raised unexpectedly for %s: %s — using legacy",
-                            from_addr, ai_err,
-                        )
-                        # Fall through to legacy path
+                        elif reply_type == "stop":
+                            await suppress_email(
+                                email=target_email,
+                                reason="unsubscribe",
+                                source="inbound_reply",
+                                db=db,
+                                lead=lead,
+                            )
+                            if lead:
+                                await _delete_lead(db, lead, "STOP request — unsubscribed")
+                                stats["deleted"] += 1
+                            else:
+                                logger.debug(f"[reply_engine] STOP from unknown email: {from_addr}")
+                                stats["other"] += 1
 
-                # ── Legacy path (always runs when mode=off; fallback when AI fails) ──
-                reply_type, tier_tag = classify_reply_with_tag(subject, body, from_addr)
-                logger.info(
-                    f"[reply_engine] {from_addr} | {reply_type.upper()}"
-                    + (f" [{tier_tag}]" if tier_tag else "")
-                    + f" | '{subject[:60]}'"
-                )
+                        elif reply_type == "bounce":
+                            await suppress_email(
+                                email=target_email,
+                                reason="bounce",
+                                source="inbound_reply",
+                                db=db,
+                                lead=lead,
+                            )
+                            if lead:
+                                await _delete_lead(db, lead, f"Hard bounce — invalid email address")
+                                stats["deleted"] += 1
+                            else:
+                                logger.debug(f"[reply_engine] Bounce for unknown address: {target_email}")
+                                stats["other"] += 1
 
-                # For bounces: match by original recipient, not from_addr
-                if reply_type == "bounce":
-                    target_email = _extract_original_to(headers, body) or from_addr
-                else:
-                    target_email = from_addr
+                        elif reply_type == "soft_bounce":
+                            if lead:
+                                await _flag_soft_bounce(db, lead, snippet)
+                            stats["soft_bounce"] += 1
 
-                lead = await _find_lead_by_email(db, target_email)
+                        else:
+                            stats["other"] += 1
 
-                # Also check suppression_service classification for unsubscribe / opt-out intent
-                from app.services.suppression_service import classify_reply as check_reply_intent, suppress_email
-                if reply_type not in ("stop", "bounce") and check_reply_intent(f"{subject}\n{body}") == "unsubscribe":
-                    reply_type = "stop"
+                    except Exception as e:
+                        logger.error(f"[reply_engine] Error processing email from {em.get('from_addr','')} : {e}")
+                        stats["errors"] += 1
+                    finally:
+                        _SYNC_STATE["processed"] = idx + 1
 
-                if reply_type == "positive":
-                    if lead:
-                        await _mark_converted(db, lead, snippet, "positive", tier_tag=tier_tag)
-                        stats["positive"] += 1
-                    else:
-                        logger.debug(f"[reply_engine] Positive reply but no lead found for {target_email}")
-                        stats["other"] += 1
-
-                elif reply_type == "stop":
-                    await suppress_email(
-                        email=target_email,
-                        reason="unsubscribe",
-                        source="inbound_reply",
-                        db=db,
-                        lead=lead,
-                    )
-                    if lead:
-                        await _delete_lead(db, lead, "STOP request — unsubscribed")
-                        stats["deleted"] += 1
-                    else:
-                        logger.debug(f"[reply_engine] STOP from unknown email: {from_addr}")
-                        stats["other"] += 1
-
-                elif reply_type == "bounce":
-                    await suppress_email(
-                        email=target_email,
-                        reason="bounce",
-                        source="inbound_reply",
-                        db=db,
-                        lead=lead,
-                    )
-                    if lead:
-                        await _delete_lead(db, lead, f"Hard bounce — invalid email address")
-                        stats["deleted"] += 1
-                    else:
-                        logger.debug(f"[reply_engine] Bounce for unknown address: {target_email}")
-                        stats["other"] += 1
-
-                elif reply_type == "soft_bounce":
-                    if lead:
-                        await _flag_soft_bounce(db, lead, snippet)
-                    stats["soft_bounce"] += 1
-
-                else:
-                    stats["other"] += 1
-
-            except Exception as e:
-                logger.error(f"[reply_engine] Error processing email from {em.get('from_addr','')} : {e}")
-                stats["errors"] += 1
+            _SYNC_STATE.update({
+                "running": False,
+                "phase": "done",
+                "stats": dict(stats),
+                "error": None,
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+            })
+        except Exception:
+            if _SYNC_STATE.get("running"):
+                _SYNC_STATE.update({
+                    "running": False,
+                    "phase": "error",
+                    "finished_at": datetime.now(timezone.utc).isoformat(),
+                })
+            raise
 
     logger.info(f"[reply_engine] Done — {stats}")
     return stats

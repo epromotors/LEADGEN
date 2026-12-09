@@ -4,11 +4,11 @@ from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query, 
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import selectinload, load_only
 
 from app.config import settings
 from app.database import get_db
-from app.models import Lead, ActivityLog, EmailAssociationStatus
+from app.models import Lead, ActivityLog, EmailAssociationStatus, Audit
 from app.schemas import LeadResponse, LeadListResponse, LeadUpdate, ApproveAssociationRequest
 from app.utils.csv_parser import parse_and_clean_csv
 from app.routers.auth import require_authorized_operator
@@ -42,7 +42,7 @@ class BulkDeleteRequest(BaseModel):
     confirmed_count: int = Field(ge=1, le=500)
 
 
-def _make_lead_response(lead: Lead) -> dict:
+def _make_lead_response(lead: Lead, summary: bool = False) -> dict:
     """
     Build a LeadResponse-compatible dict from a Lead ORM instance.
     Pulls audit_error from the eagerly-loaded .audit relationship so the
@@ -52,13 +52,18 @@ def _make_lead_response(lead: Lead) -> dict:
     niche_id = getattr(lead, 'niche_id', None)
     from app.services.niche_router import niche_name_from_id
     niche_lbl = niche_name_from_id(niche_id) if niche_id else None
-    return LeadResponse.model_validate(lead).model_copy(
-        update={
-            "audit_error": audit.error_message if audit else None,
-            "audit_status": audit.status if audit else None,
-            "niche_label": niche_lbl,
-        }
-    )
+    updates = {
+        "audit_error": audit.error_message if audit else None,
+        "audit_status": audit.status if audit else None,
+        "niche_label": niche_lbl,
+    }
+    if summary:
+        updates.update({
+            "email_verification_details": None,
+            "website_candidates": None,
+            "email_candidates": None,
+        })
+    return LeadResponse.model_validate(lead).model_copy(update=updates)
 
 
 
@@ -110,6 +115,7 @@ async def upload_leads(
             skipped += 1
             continue
         is_inferred = row.pop("is_inferred_website", False)
+        csv_category = row.pop("category", None)
         lead = Lead(**row)
 
         from app.utils.email_constants import (
@@ -133,6 +139,32 @@ async def upload_leads(
                     lead.email_source_url = lead.website
                 lead.website = root_web
                 lead.website_domain = extract_domain_from_url(root_web)
+                if not is_inferred:
+                    lead.website_association_status = "verified_primary"
+                    lead.email_domain = extract_email_domain(lead.email)
+                    lead.email_domain_match = bool(
+                        lead.email_domain
+                        and lead.website_domain
+                        and (
+                            lead.email_domain == lead.website_domain
+                            or lead.email_domain.endswith("." + lead.website_domain)
+                            or lead.website_domain.endswith("." + lead.email_domain)
+                        )
+                    )
+                    if not lead.email_source_type:
+                        lead.email_source_type = "csv_import"
+                    if not lead.email_source_url:
+                        lead.email_source_url = lead.website
+                    from app.services.lead_discovery_service import classify_email_association
+                    assoc_st, assoc_reason, _ = classify_email_association(
+                        email=lead.email,
+                        business_name=lead.business_name or "",
+                        website_url=lead.website,
+                        source_type="csv_import",
+                        website_association_status="verified_primary",
+                    )
+                    lead.email_business_association_status = assoc_st.value
+                    lead.email_association_reason = assoc_reason
 
         if is_inferred and lead.website:
             lead.website_domain = extract_domain_from_url(lead.website)
@@ -170,7 +202,7 @@ async def upload_leads(
         # Niche classification intake guard
         if not getattr(lead, "niche_id", None):
             from app.services.niche_router import classify_lead_niche
-            n_id, n_kw, n_conf = classify_lead_niche(lead.business_name)
+            n_id, n_kw, n_conf = classify_lead_niche(lead.business_name, category=csv_category)
             lead.niche_id = n_id
             lead.niche_keyword = n_kw
             lead.niche_confidence = n_conf
@@ -215,6 +247,17 @@ class DiscoveryJobCreateRequest(BaseModel):
     mode: str = "uploaded_only"
     budget: Optional[int] = None
     batch_offset: Optional[int] = 0
+
+
+class DiscoveryBatchCreateRequest(BaseModel):
+    keywords: List[str] = []
+    locations: List[str] = []
+    mode: str = "uploaded_only"
+    batch_size: int = Field(100, ge=1, le=500)
+    num_batches: int = Field(5, ge=1, le=25)
+    only_unsearched: bool = True
+    pairing_order: str = "keyword_first"
+    batch_name_prefix: Optional[str] = None
 
 
 @router.get("/discovery/presets", summary="Get built-in keyword and location presets")
@@ -272,6 +315,23 @@ async def preview_discovery_combinations(payload: DiscoveryPreviewRequest):
     )
 
 
+@router.post("/discovery/batches", summary="Create multiple batches from never-searched combinations")
+async def create_discovery_batches(payload: DiscoveryBatchCreateRequest):
+    try:
+        return lead_discovery_service.create_batches(
+            keywords=payload.keywords,
+            locations=payload.locations,
+            mode=payload.mode,
+            batch_size=payload.batch_size,
+            num_batches=payload.num_batches,
+            only_unsearched=payload.only_unsearched,
+            pairing_order=payload.pairing_order,
+            batch_name_prefix=payload.batch_name_prefix,
+        )
+    except ValueError as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+
+
 @router.post("/discovery/jobs", summary="Create and trigger lead discovery job")
 async def create_discovery_job(
     payload: DiscoveryJobCreateRequest,
@@ -289,51 +349,124 @@ async def create_discovery_job(
         raise HTTPException(status_code=400, detail=str(val_err))
 
     background_tasks.add_task(lead_discovery_service.run_discovery_job, job["job_id"])
-    return job
+    return lead_discovery_service.get_job_summary(job["job_id"]) or job
 
 
-@router.get("/discovery/jobs", summary="List all discovery jobs")
+@router.get("/discovery/jobs", summary="List all discovery batches and jobs (lightweight summaries)")
 async def list_discovery_jobs():
-    return list(lead_discovery_service._jobs.values())
+    return lead_discovery_service.list_job_summaries()
 
 
 @router.get("/discovery/jobs/{job_id}", summary="Get discovery job status and discovered leads")
-async def get_discovery_job(job_id: str):
+async def get_discovery_job(
+    job_id: str,
+    summary: bool = Query(False, description="Return lightweight summary without full leads list"),
+):
+    if summary:
+        job_sum = lead_discovery_service.get_job_summary(job_id)
+        if not job_sum:
+            raise HTTPException(status_code=404, detail="Discovery job not found.")
+        return job_sum
     job = lead_discovery_service.get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Discovery job not found.")
     return job
 
 
-@router.post("/discovery/jobs/{job_id}/pause", summary="Pause a running discovery job")
-async def pause_discovery_job(job_id: str):
+@router.get("/discovery/jobs/{job_id}/results", summary="Get paginated scraped results and batch scope")
+async def get_discovery_job_results(
+    job_id: str,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+    search: str = Query(""),
+    lead_filter: str = Query("all"),
+):
     try:
-        return lead_discovery_service.pause_job(job_id)
+        return lead_discovery_service.get_job_results_paginated(
+            job_id=job_id,
+            page=page,
+            page_size=page_size,
+            search=search,
+            lead_filter=lead_filter,
+        )
     except KeyError:
         raise HTTPException(status_code=404, detail="Discovery job not found.")
 
 
-@router.post("/discovery/jobs/{job_id}/resume", summary="Resume a paused discovery job")
+@router.post("/discovery/jobs/{job_id}/pause", summary="Pause a running discovery job")
+async def pause_discovery_job(job_id: str):
+    try:
+        lead_discovery_service.pause_job(job_id)
+        return lead_discovery_service.get_job_summary(job_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Discovery job not found.")
+
+
+@router.post("/discovery/jobs/{job_id}/resume", summary="Run or resume a discovery batch from where it stopped")
 async def resume_discovery_job(
     job_id: str,
     background_tasks: BackgroundTasks,
 ):
     try:
-        job = lead_discovery_service.resume_job(job_id)
+        lead_discovery_service.resume_job(job_id)
         background_tasks.add_task(lead_discovery_service.run_discovery_job, job_id)
-        return job
+        return lead_discovery_service.get_job_summary(job_id)
     except KeyError:
         raise HTTPException(status_code=404, detail="Discovery job not found.")
     except ValueError as val_err:
         raise HTTPException(status_code=400, detail=str(val_err))
 
 
+@router.post("/discovery/jobs/{job_id}/run", summary="Start or resume a discovery batch")
+async def run_discovery_batch(
+    job_id: str,
+    background_tasks: BackgroundTasks,
+):
+    return await resume_discovery_job(job_id=job_id, background_tasks=background_tasks)
+
+
+@router.post("/discovery/jobs/{job_id}/stop", summary="Stop a running or paused discovery batch")
+async def stop_discovery_job(job_id: str):
+    try:
+        lead_discovery_service.cancel_job(job_id)
+        return lead_discovery_service.get_job_summary(job_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Discovery job not found.")
+
+
 @router.post("/discovery/jobs/{job_id}/cancel", summary="Cancel a discovery job")
 async def cancel_discovery_job(job_id: str):
     try:
-        return lead_discovery_service.cancel_job(job_id)
+        lead_discovery_service.cancel_job(job_id)
+        return lead_discovery_service.get_job_summary(job_id)
     except KeyError:
         raise HTTPException(status_code=404, detail="Discovery job not found.")
+
+
+@router.post("/discovery/jobs/{job_id}/restart", summary="Restart a discovery batch fresh from combination #1")
+async def restart_discovery_job(
+    job_id: str,
+    background_tasks: BackgroundTasks,
+):
+    try:
+        lead_discovery_service.restart_job(job_id)
+        background_tasks.add_task(lead_discovery_service.run_discovery_job, job_id)
+        return lead_discovery_service.get_job_summary(job_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Discovery job not found.")
+    except ValueError as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+
+
+@router.delete("/discovery/jobs/{job_id}", summary="Delete a discovery batch from history")
+async def delete_discovery_job(job_id: str):
+    try:
+        lead_discovery_service.delete_job(job_id)
+        return {"deleted": job_id}
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Discovery job not found.")
+    except ValueError as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
 
 
 @router.get("/discovery/jobs/{job_id}/export", summary="Export discovered leads to CSV")
@@ -361,7 +494,9 @@ async def list_leads(
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=5000),
     status: Optional[str] = Query(None),
+    niche_id: Optional[int] = Query(None, description="Filter by niche_id (0 = unclassified)"),
     q: Optional[str] = Query(None, description="Search by business name or email"),
+    summary: bool = Query(False, description="Omit heavy JSON fields for fast picker loading"),
     db: AsyncSession = Depends(get_db),
 ):
     from app.models import Audit
@@ -379,6 +514,14 @@ async def list_leads(
         query = query.where(Lead.status == status)
         count_q = count_q.where(Lead.status == status)
 
+    if niche_id is not None:
+        if niche_id == 0:
+            query = query.where(Lead.niche_id.is_(None))
+            count_q = count_q.where(Lead.niche_id.is_(None))
+        else:
+            query = query.where(Lead.niche_id == niche_id)
+            count_q = count_q.where(Lead.niche_id == niche_id)
+
     if q and q.strip():
         term = f"%{q.strip()}%"
         search_filter = or_(
@@ -391,11 +534,13 @@ async def list_leads(
 
     total = (await db.execute(count_q)).scalar_one()
 
-    query = query.options(selectinload(Lead.audit)).offset((page - 1) * page_size).limit(page_size)
+    query = query.options(
+        selectinload(Lead.audit).load_only(Audit.id, Audit.lead_id, Audit.status, Audit.error_message)
+    ).offset((page - 1) * page_size).limit(page_size)
     result = await db.execute(query)
     leads = result.scalars().all()
 
-    items = [_make_lead_response(lead) for lead in leads]
+    items = [_make_lead_response(lead, summary=summary) for lead in leads]
     return LeadListResponse(total=total, items=items)
 
 
@@ -652,10 +797,40 @@ async def keep_lead_under_review(
     return {"lead_id": str(lead.id), "status": "kept_for_review"}
 
 
+@router.get("/niches", summary="List canonical lead niche categories")
+async def list_lead_niches():
+    from app.services.niche_router import NICHE_ID_TO_NAME
+    return [{"id": nid, "name": name} for nid, name in NICHE_ID_TO_NAME.items()]
+
+
+@router.post("/reclassify-niches", summary="Auto-classify unclassified, unlocked leads into canonical niches")
+async def reclassify_unclassified_niches(db: AsyncSession = Depends(get_db)):
+    from app.services.niche_router import classify_lead_niche
+    stmt = select(Lead).where(Lead.niche_id.is_(None), Lead.niche_locked.is_(False))
+    leads = list((await db.execute(stmt)).scalars().all())
+    classified = 0
+    for lead in leads:
+        n_id, n_kw, n_conf = classify_lead_niche(lead.business_name or "")
+        if n_id:
+            lead.niche_id = n_id
+            lead.niche_keyword = n_kw
+            lead.niche_confidence = n_conf
+            classified += 1
+    if classified:
+        db.add(ActivityLog(
+            event_type="niches_reclassified",
+            message=f"Auto-classified {classified} of {len(leads)} unclassified lead(s).",
+        ))
+        await db.commit()
+    return {"checked": len(leads), "classified": classified}
+
+
 @router.get("/{lead_id}", response_model=LeadResponse, summary="Get a single lead")
 async def get_lead(lead_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     result = await db.execute(
-        select(Lead).where(Lead.id == lead_id).options(selectinload(Lead.audit))
+        select(Lead)
+        .where(Lead.id == lead_id)
+        .options(selectinload(Lead.audit).load_only(Audit.id, Audit.lead_id, Audit.status, Audit.error_message))
     )
     lead = result.scalar_one_or_none()
     if not lead:
@@ -712,7 +887,15 @@ async def update_lead(
         lead.business_name = body.business_name.strip()
         updated_fields.append("name")
     if body.email is not None:
-        lead.email = body.email.strip()
+        new_email = body.email.strip().lower()
+        old_email = (lead.email or "").strip().lower()
+        if new_email != old_email:
+            lead.email = new_email
+            lead.email_verification_status = "unverified"
+            lead.email_verified_at = None
+            lead.email_verification_details = None
+        else:
+            lead.email = body.email.strip()
         updated_fields.append("email")
     if body.phone is not None:
         lead.phone = body.phone.strip() or None
@@ -738,6 +921,8 @@ async def update_lead(
             else:
                 lead.website = raw_web
                 lead.website_domain = extract_domain_from_url(raw_web)
+            if body.website_association_status is None and lead.website_domain:
+                lead.website_association_status = "verified_primary"
         else:
             lead.website = ""
             lead.website_domain = ""
@@ -772,21 +957,49 @@ async def update_lead(
         lead.quarantine_reason = body.quarantine_reason.strip() or None
         updated_fields.append("quarantine_reason")
     if body.niche_id is not None:
-        lead.niche_id = body.niche_id
-        lead.niche_locked = True if body.niche_locked is None else body.niche_locked
-        from app.services.niche_router import niche_name_from_id
-        lead.niche_keyword = niche_name_from_id(body.niche_id) or "manual_override"
-        lead.niche_confidence = 1.0
+        if body.niche_id == 0:
+            lead.niche_id = None
+            lead.niche_keyword = None
+            lead.niche_confidence = None
+            lead.niche_locked = bool(body.niche_locked) if body.niche_locked is not None else False
+        else:
+            lead.niche_id = body.niche_id
+            lead.niche_locked = True if body.niche_locked is None else body.niche_locked
+            from app.services.niche_router import niche_name_from_id, HIGH_CONFIDENCE_SCORE
+            lead.niche_keyword = niche_name_from_id(body.niche_id) or "manual_override"
+            lead.niche_confidence = HIGH_CONFIDENCE_SCORE
         updated_fields.append("niche_id")
     elif body.niche_locked is not None:
         lead.niche_locked = body.niche_locked
         updated_fields.append("niche_locked")
+    elif body.business_name is not None and not getattr(lead, "niche_locked", False) and not getattr(lead, "niche_id", None):
+        from app.services.niche_router import classify_lead_niche
+        n_id, n_kw, n_conf = classify_lead_niche(lead.business_name)
+        if n_id:
+            lead.niche_id = n_id
+            lead.niche_keyword = n_kw
+            lead.niche_confidence = n_conf
+            updated_fields.append("niche_id")
+
+    if body.email is not None or body.website is not None:
+        from app.services.lead_discovery_service import extract_email_domain
+        em_dom = extract_email_domain(lead.email)
+        lead.email_domain = em_dom or None
+        web_dom = lead.website_domain or ""
+        if em_dom and web_dom:
+            lead.email_domain_match = (
+                em_dom == web_dom or em_dom.endswith("." + web_dom) or web_dom.endswith("." + em_dom)
+            )
+        elif not web_dom:
+            lead.email_domain_match = False
 
     await db.commit()
 
     # Re-fetch with audit relationship so audit_error is included in response
     result = await db.execute(
-        select(Lead).where(Lead.id == lead_id).options(selectinload(Lead.audit))
+        select(Lead)
+        .where(Lead.id == lead_id)
+        .options(selectinload(Lead.audit).load_only(Audit.id, Audit.lead_id, Audit.status, Audit.error_message))
     )
     lead = result.scalar_one()
 
@@ -836,10 +1049,11 @@ async def approve_lead_association(
     lead.email_business_association_status = EmailAssociationStatus.APPROVED.value
     lead.email_association_reason = f"Approved by {trusted_reviewer} ({body.policy_reference}): {body.reason.strip()}"
 
-    # If quarantined for association reason, check if it can be unquarantined
-    if lead.is_quarantined:
+    # If quarantined for association or verification reason, check if it can be unquarantined
+    if lead.is_quarantined and not getattr(lead, "is_suppressed", False):
         q_reason = (lead.quarantine_reason or "").lower()
-        if any(term in q_reason for term in ("association", "external_domain", "mismatched", "designer", "free mail", "free-mail", "unverified domain")):
+        is_hard_safety = any(t in q_reason for t in ("bounce", "complaint", "suppressed", "stop", "unsubscribe", "directory platform"))
+        if not is_hard_safety and any(term in q_reason for term in ("association", "external_domain", "mismatched", "designer", "free mail", "free-mail", "unverified", "verification")):
             if lead.email_verification_status == "valid":
                 lead.is_quarantined = False
                 lead.quarantine_reason = None
@@ -855,7 +1069,9 @@ async def approve_lead_association(
     await db.commit()
 
     result = await db.execute(
-        select(Lead).where(Lead.id == lead_id).options(selectinload(Lead.audit))
+        select(Lead)
+        .where(Lead.id == lead_id)
+        .options(selectinload(Lead.audit).load_only(Audit.id, Audit.lead_id, Audit.status, Audit.error_message))
     )
     return _make_lead_response(result.scalar_one())
 

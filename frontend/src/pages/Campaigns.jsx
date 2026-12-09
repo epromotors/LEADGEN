@@ -110,18 +110,46 @@ export default function Campaigns() {
   })
 
   const pollRef = useRef(null)
+  const pollInFlightRef = useRef(false)
 
-  const loadData = useCallback(async (isRefresh = false) => {
+  const loadPickerLeads = useCallback(async () => {
+    try {
+      const lRes = await getAllLeadsForPicker()
+      setLeads(lRes.data?.items || [])
+      return true
+    } catch {
+      return false
+    }
+  }, [])
+
+  const loadCampaignsOnly = useCallback(async () => {
+    if (pollInFlightRef.current) return
+    pollInFlightRef.current = true
+    try {
+      const [cRes, sRes] = await Promise.allSettled([
+        getCampaigns(),
+        getSenderStatus(),
+      ])
+      if (cRes.status === 'fulfilled') setCampaigns(cRes.value.data || [])
+      if (sRes.status === 'fulfilled') setSenderStatus(sRes.value.data)
+    } finally {
+      pollInFlightRef.current = false
+    }
+  }, [])
+
+  const loadData = useCallback(async (isRefresh = false, includeLeads = true) => {
     if (isRefresh) setRefreshing(true)
     else setLoading(true)
     setPartialError(null)
 
-    const [cRes, lRes, sRes, segRes] = await Promise.allSettled([
+    const requests = [
       getCampaigns(),
-      getAllLeadsForPicker(),
       getSenderStatus(),
       getCampaignSegments(),
-    ])
+      ...(includeLeads ? [getAllLeadsForPicker()] : []),
+    ]
+    const results = await Promise.allSettled(requests)
+    const [cRes, sRes, segRes, lRes] = results
 
     const failed = []
 
@@ -129,12 +157,6 @@ export default function Campaigns() {
       setCampaigns(cRes.value.data || [])
     } else {
       failed.push('Campaigns')
-    }
-
-    if (lRes.status === 'fulfilled') {
-      setLeads(lRes.value.data?.items || [])
-    } else {
-      failed.push('Prospect Leads')
     }
 
     if (sRes.status === 'fulfilled') {
@@ -162,6 +184,14 @@ export default function Campaigns() {
       }
     }
 
+    if (includeLeads) {
+      if (lRes?.status === 'fulfilled') {
+        setLeads(lRes.value.data?.items || [])
+      } else {
+        failed.push('Prospect Leads')
+      }
+    }
+
     if (failed.length > 0) {
       setPartialError(`Unable to reach: ${failed.join(', ')}. Remaining workspace data loaded.`)
     }
@@ -171,10 +201,27 @@ export default function Campaigns() {
   }, [])
 
   useEffect(() => {
-    loadData()
-    pollRef.current = setInterval(() => loadData(true), 8000)
-    return () => clearInterval(pollRef.current)
+    loadData(false, false)
   }, [loadData])
+
+  const hasActivePollingCampaign = campaigns.some(c => c.status === 'sending' || c.status === 'scheduled')
+
+  // Only poll lightweight campaign + sender status while a campaign is actively sending or scheduled
+  useEffect(() => {
+    if (!hasActivePollingCampaign) {
+      if (pollRef.current) clearInterval(pollRef.current)
+      pollRef.current = null
+      return
+    }
+    pollRef.current = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return
+      loadCampaignsOnly()
+    }, 6000)
+    return () => {
+      if (pollRef.current) clearInterval(pollRef.current)
+      pollRef.current = null
+    }
+  }, [hasActivePollingCampaign, loadCampaignsOnly])
 
   // Consequential action trigger (opens modal for send, reset, delete; executes immediately for pause, resume)
   const handleAction = async (action, campaign) => {
@@ -295,7 +342,10 @@ export default function Campaigns() {
 
           <button
             type="button"
-            onClick={() => setShowTestModal(true)}
+            onClick={() => {
+              setShowTestModal(true)
+              loadPickerLeads()
+            }}
             className="btn-secondary text-xs py-2 px-3 flex items-center gap-1.5"
             title="Dispatch a test preview to operator inbox"
           >
@@ -305,7 +355,13 @@ export default function Campaigns() {
 
           <button
             type="button"
-            onClick={() => setShowEditor(prev => !prev)}
+            onClick={() => {
+              setShowEditor(prev => {
+                const next = !prev
+                if (next) loadPickerLeads()
+                return next
+              })
+            }}
             className={`btn-primary text-xs py-2 px-4 flex items-center gap-1.5 font-semibold ${
               showEditor ? 'bg-slate-700 hover:bg-slate-600' : ''
             }`}
@@ -337,6 +393,7 @@ export default function Campaigns() {
           leads={leads}
           segments={segments}
           onClose={() => setShowEditor(false)}
+          onLeadsUpdated={() => loadData(true)}
           onCreate={() => {
             setShowEditor(false)
             loadData(true)

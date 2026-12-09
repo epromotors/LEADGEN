@@ -18,13 +18,25 @@ api.interceptors.request.use((config) => {
 // IST rotating log file as the backend.
 // Queued to avoid log loops (skipLog flag) and deduplicated every 5 s.
 const _logQueue  = []
+const _recentLogs = new Map()
 let   _logFlush  = null
 
 function _sendToBackend(level, message, context = '') {
+  const key = `${level}:${message}`
+  const now = Date.now()
+  const last = _recentLogs.get(key)
+  if (last && now - last < 5000) return
+  _recentLogs.set(key, now)
+  if (_recentLogs.size > 100) {
+    const oldestKey = _recentLogs.keys().next().value
+    if (oldestKey) _recentLogs.delete(oldestKey)
+  }
+  if (_logQueue.length >= 20) return
+
   _logQueue.push({ level, message, context })
   if (!_logFlush) {
     _logFlush = setTimeout(() => {
-      const batch = _logQueue.splice(0)
+      const batch = _logQueue.splice(0, 20)
       _logFlush  = null
       batch.forEach(entry => {
         // Fire-and-forget — never throw
@@ -84,16 +96,27 @@ export const uploadLeads = (formData) =>
   api.post('/leads/upload', formData, { headers: { 'Content-Type': 'multipart/form-data' } })
 
 // getLeads: paginated list used by Leads page
-export const getLeads = ({ page = 1, page_size = 50, status = '', q = '' } = {}) =>
-  api.get('/leads/', { params: { page, page_size, ...(status && { status }), ...(q && { q }) } })
+export const getLeads = ({ page = 1, page_size = 50, status = '', q = '', niche_id = '', summary = false } = {}) =>
+  api.get('/leads/', {
+    params: {
+      page,
+      page_size,
+      ...(status && { status }),
+      ...(q && { q }),
+      ...(niche_id !== '' && niche_id !== null && niche_id !== undefined && { niche_id }),
+      ...(summary && { summary: true }),
+    },
+  })
 
-// getAllLeadsForPicker: load all leads for campaign creation panel (no page cap)
+// getAllLeadsForPicker: load lightweight lead summaries for campaign creation panel
 export const getAllLeadsForPicker = () =>
-  api.get('/leads/', { params: { page: 1, page_size: 5000 } })
+  api.get('/leads/', { params: { page: 1, page_size: 2500, summary: true } })
 
 export const deleteLead      = (id)  => api.delete(`/leads/${id}`)
 export const bulkDeleteLeads = (ids) => api.post('/leads/bulk-delete', { ids, confirmed_count: ids.length })
 export const updateLead      = (id, data) => api.patch(`/leads/${id}`, data)
+export const getLeadNiches   = ()    => api.get('/leads/niches')
+export const reclassifyLeadNiches = () => api.post('/leads/reclassify-niches')
 export const getLeadQualityReviewQueue = (params = {}) => api.get('/leads/quality-repair/review-queue', { params })
 export const previewLeadQualityRepair = (leadIds) => api.post('/leads/quality-repair/preview', { lead_ids: leadIds })
 export const retryLeadQualityDiscovery = (id, reverifyEmail = false) =>
@@ -114,20 +137,32 @@ export const uploadDiscoveryTxt = (file, fileType) => {
     headers: { 'Content-Type': 'multipart/form-data' },
   })
 }
-export const previewDiscovery = (data) =>
-  api.post('/leads/discovery/preview', data)
+export const previewDiscovery = (data, config = {}) =>
+  api.post('/leads/discovery/preview', data, config)
+export const createDiscoveryBatches = (data) =>
+  api.post('/leads/discovery/batches', data)
 export const createDiscoveryJob = (data) =>
   api.post('/leads/discovery/jobs', data)
 export const getDiscoveryJobs = () =>
   api.get('/leads/discovery/jobs')
-export const getDiscoveryJob = (jobId) =>
-  api.get(`/leads/discovery/jobs/${jobId}`)
+export const getDiscoveryJob = (jobId, summary = false) =>
+  api.get(`/leads/discovery/jobs/${jobId}`, { params: summary ? { summary: true } : {} })
+export const getDiscoveryJobResults = (jobId, params = {}) =>
+  api.get(`/leads/discovery/jobs/${jobId}/results`, { params })
+export const runDiscoveryBatch = (jobId) =>
+  api.post(`/leads/discovery/jobs/${jobId}/run`)
 export const pauseDiscoveryJob = (jobId) =>
   api.post(`/leads/discovery/jobs/${jobId}/pause`)
 export const resumeDiscoveryJob = (jobId) =>
   api.post(`/leads/discovery/jobs/${jobId}/resume`)
+export const stopDiscoveryJob = (jobId) =>
+  api.post(`/leads/discovery/jobs/${jobId}/stop`)
 export const cancelDiscoveryJob = (jobId) =>
   api.post(`/leads/discovery/jobs/${jobId}/cancel`)
+export const restartDiscoveryJob = (jobId) =>
+  api.post(`/leads/discovery/jobs/${jobId}/restart`)
+export const deleteDiscoveryJob = (jobId) =>
+  api.delete(`/leads/discovery/jobs/${jobId}`)
 export const getDiscoveryExportUrl = (jobId, format = 'leadgen', sendableOnly = false) =>
   `/api/leads/discovery/jobs/${jobId}/export?format=${format}${sendableOnly ? '&sendable_only=true' : ''}`
 export const downloadDiscoveryExport = async (jobId, format = 'leadgen', sendableOnly = false) => {
@@ -194,6 +229,7 @@ export const refreshCampaignAudit   = (leadId)          => api.post(`/campaigns/
 // ─── Replies & Inbox ───────────────────────────────────────────────────────
 export const checkReplies         = ()                  => api.post('/replies/check')
 export const checkRepliesNow      = ()                  => api.post('/replies/check-now', null, { timeout: 300000 })
+export const getReplySyncStatus   = ()                  => api.get('/replies/sync-status')
 export const getConvertedLeads    = ({ page = 1, page_size = 50 } = {}) =>
   api.get('/replies/converted', { params: { page, page_size } })
 export const getAllReplies        = ({ page = 1, page_size = 100 } = {}) =>
@@ -257,6 +293,7 @@ export const verifySingleEmail            = (data) => api.post('/email-verify/si
 export const verifyLeadEmail              = (leadId, data = {}) => api.post(`/email-verify/lead/${leadId}`, data)
 export const reverifyLead                 = (leadId, data = {}) => api.post(`/email-verify/reverify/${leadId}`, data)
 export const bulkVerifyEmails             = (data = {}) => api.post('/email-verify/bulk', data)
+export const bulkCheckEmails              = (data = {}) => api.post('/email-verify/bulk-check', data)
 export const getEmailVerificationProgress = () => api.get('/email-verify/progress')
 export const cancelEmailVerificationJob   = () => api.post('/email-verify/cancel')
 export const getEmailVerificationStats    = () => api.get('/email-verify/stats')
@@ -264,6 +301,7 @@ export const getEmailVerificationLeads    = (params = {}) => api.get('/email-ver
 export const bulkApproveDomainMatches     = (data = {}) => api.post('/email-verify/bulk-approve-domain-matches', data)
 export const bulkReverifyLeads            = (data = {}) => api.post('/email-verify/bulk-reverify', data)
 export const bulkPromoteLeads             = (data = {}) => api.post('/email-verify/bulk-promote', data)
+export const resolveAllStuckLeads         = () => api.post('/email-verify/resolve-all-stuck')
 export const bulkDeleteLeadsFromDB        = (ids) => api.post('/leads/bulk-delete', { ids, confirmed_count: ids.length })
 export const promoteLeadToSendable        = (leadId, data = {}) => api.post(`/email-verify/promote-to-sendable/${leadId}`, data)
 export const deleteLeadFromDB             = (leadId) => api.delete(`/leads/${leadId}`)

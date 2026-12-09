@@ -62,9 +62,10 @@ INVALID_EMAIL_SUBSTRINGS = [
 ]
 
 INVALID_TLDS = {
-    "png", "jpg", "jpeg", "gif", "svg", "webp", "ico", "bmp", "pdf",
-    "zip", "js", "css", "php", "html", "htm", "xml", "txt", "json",
-    "mp4", "mp3", "woff", "woff2", "ttf", "eot",
+    "png", "jpg", "jpeg", "gif", "svg", "webp", "ico", "bmp", "tiff", "avif",
+    "heic", "heif", "pdf", "zip", "js", "mjs", "css", "map", "wasm",
+    "php", "html", "htm", "xml", "txt", "json",
+    "mp4", "mp3", "woff", "woff2", "ttf", "otf", "eot",
 }
 
 JUNK_DOMAINS = {
@@ -124,10 +125,74 @@ DEFAULT_PRESET_KEYWORDS: List[str] = [
 ]
 
 DEFAULT_PRESET_LOCATIONS: List[str] = [
-    "Austin, Texas, USA", "Dallas, Texas, USA", "Houston, Texas, USA",
-    "London, UK", "Manchester, UK", "Birmingham, UK",
-    "Delhi, India", "Dehradun, Uttarakhand, India", "Roorkee, Uttarakhand, India", "Haridwar, Uttarakhand, India",
-    "Sydney, Australia", "Melbourne, Australia", "Toronto, Canada",
+    "Delhi, India",
+    "Mumbai, India",
+    "Bangalore, India",
+    "Hyderabad, India",
+    "Chennai, India",
+    "Pune, India",
+    "Ahmedabad, India",
+    "Surat, India",
+    "Jaipur, India",
+    "Lucknow, India",
+    "Meerut, India",
+    "Noida, India",
+    "Gurgaon, India",
+    "Faridabad, India",
+    "Ghaziabad, India",
+    "Kanpur, India",
+    "Nagpur, India",
+    "Indore, India",
+    "Bhopal, India",
+    "Patna, India",
+    "Vadodara, India",
+    "Coimbatore, India",
+    "Visakhapatnam, India",
+    "Manesar, India",
+    "Bhiwadi, India",
+    "Neemrana, India",
+    "Vapi, India",
+    "Ankleshwar, India",
+    "Sanand, India",
+    "Hosur, India",
+    "Sriperumbudur, India",
+    "Chakan, India",
+    "MIDC Pune, India",
+    "Peenya Bangalore, India",
+    "Kolkata, India",
+    "Chandigarh, India",
+    "Ludhiana, India",
+    "Amritsar, India",
+    "Jalandhar, India",
+    "Dehradun, India",
+    "Haridwar, India",
+    "Roorkee, India",
+    "Haldwani, India",
+    "Rudrapur, India",
+    "Agra, India",
+    "Varanasi, India",
+    "Prayagraj, India",
+    "Bareilly, India",
+    "Moradabad, India",
+    "Aligarh, India",
+    "Saharanpur, India",
+    "Gorakhpur, India",
+    "Udaipur, India",
+    "Jodhpur, India",
+    "Kota, India",
+    "Ajmer, India",
+    "Rajkot, India",
+    "Bharuch, India",
+    "Gandhinagar, India",
+    "Jamnagar, India",
+    "Morbi, India",
+    "Nashik, India",
+    "Aurangabad, India",
+    "Thane, India",
+    "Navi Mumbai, India",
+    "Kolhapur, India",
+    "Solapur, India",
+    "Raipur, India"
 ]
 
 
@@ -165,10 +230,17 @@ def clean_email(raw: Any) -> Optional[str]:
     local, _, domain = e.partition("@")
     if not local or not domain or "." not in domain:
         return None
-    if any(bad in e for bad in INVALID_EMAIL_SUBSTRINGS):
+    _placeholder_locals = {"example", "test", "demo", "sample", "user", "noreply", "no-reply", "your"}
+    _bad_domain_parts = ("wixpress", "squarespace", "wordpress", "sentry.io", "schema.org", "w3.org", "example.")
+    if (
+        local in _placeholder_locals
+        or any(bad in domain for bad in _bad_domain_parts)
+        or e in ("your@email", "email@domain")
+        or e.startswith(("noreply@", "no-reply@", "donotreply@", "do-not-reply@"))
+    ):
         return None
     tld = domain.rsplit(".", 1)[-1]
-    if not tld.isalpha() or not (2 <= len(tld) <= 6) or tld in INVALID_TLDS:
+    if not tld.isalpha() or not (2 <= len(tld) <= 24) or tld in INVALID_TLDS:
         return None
     if domain in JUNK_DOMAINS:
         return None
@@ -213,7 +285,7 @@ def clean_website(url: Any) -> str:
     try:
         parsed = urlparse(u)
         netloc = parsed.netloc.lower()
-        clean_net = netloc.lstrip("www.")
+        clean_net = netloc.removeprefix("www.")
         if (
             clean_net in JUNK_DOMAINS
             or "google." in netloc
@@ -298,7 +370,7 @@ def score_website_candidate(
 
     loc_lower = location.lower()
     for country, tlds in COUNTRY_CCTLD_MAP.items():
-        if country in loc_lower:
+        if re.search(rf"\b{re.escape(country)}\b", loc_lower):
             if any(domain.endswith(tld) for tld in tlds):
                 score += 0.3
             else:
@@ -363,11 +435,11 @@ def classify_email_association(
     # If the website candidate was inferred from the email domain or search candidate:
     # A matching domain is expected, but the company association is not independently verified.
     # Do not auto-approve association solely based on domain matching.
-    if (website_association_status in ("candidate_match", "inferred", "unverified_search") or is_website_inferred) and web_dom:
+    if (website_association_status in ("candidate_match", "inferred", "unverified_search", "conflicting", "inconclusive", "unverified") or is_website_inferred) and web_dom:
         if email_dom == web_dom or email_dom.endswith("." + web_dom) or web_dom.endswith("." + email_dom):
             return (
                 EmailAssociationStatus.EXTERNAL_DOMAIN_REVIEW,
-                "Website candidate inferred from the business email domain. The company association is not independently verified.",
+                f"Website association is '{website_association_status or 'inferred'}'; company association is not independently verified.",
                 False,
             )
 
@@ -379,19 +451,8 @@ def classify_email_association(
             True,
         )
 
-    # 2. Agency / Designer / Footer credit mismatch (applies to external/non-matching domains)
-    if context_text:
-        clean_context = re.sub(r"<[^>]+>", " ", context_text).lower()
-        clean_context = re.sub(r"\s+", " ", clean_context).strip()
-        for pat in AGENCY_DESIGNER_PATTERNS:
-            if re.search(pat, clean_context):
-                return (
-                    EmailAssociationStatus.MISMATCHED_SOURCE,
-                    f"Email detected in designer/agency/credit context: '{clean_context[:60]}'",
-                    False,
-                )
-
-    # 3. Free / Public email providers (e.g. Gmail, Outlook, Yahoo)
+    # 2. Free / Public email providers (evaluated before agency/footer credit patterns so
+    # legitimate Gmail/Outlook business emails near compact footer credits aren't misclassified)
     if is_public_email_provider(email_dom) or email_dom in FREE_EMAIL_PROVIDERS:
         local_part = cleaned.split("@")[0].lower()
         clean_name = re.sub(r"[^a-zA-Z0-9\s]", " ", business_name.lower())
@@ -433,6 +494,18 @@ def classify_email_association(
             f"Free mail provider ({email_dom}) extracted from search source '{source_type}'; lacks direct official business source evidence",
             False,
         )
+
+    # 3. Agency / Designer / Footer credit mismatch (applies to non-free external domains)
+    if context_text:
+        clean_context = re.sub(r"<[^>]+>", " ", context_text).lower()
+        clean_context = re.sub(r"\s+", " ", clean_context).strip()
+        for pat in AGENCY_DESIGNER_PATTERNS:
+            if re.search(pat, clean_context):
+                return (
+                    EmailAssociationStatus.MISMATCHED_SOURCE,
+                    f"Email detected in designer/agency/credit context: '{clean_context[:60]}'",
+                    False,
+                )
 
     # 4. Cross-domain mismatch on scraped page
     if source_type in ("http_page_scrape", "http_contact_page") and web_dom and email_dom != web_dom:
@@ -895,20 +968,25 @@ def is_safe_external_url(url: str, allow_test_loopback: bool = False) -> Tuple[b
         if not allow_test_loopback:
             return False, f"Blocked local host: {hostname}"
 
-    # Try resolving to IP and check blocked subnets
+    # Try resolving to IP and check blocked subnets using ipaddress
+    import ipaddress
     try:
         ip_info = socket.getaddrinfo(hostname, None)
         for item in ip_info:
-            ip_str = item[4][0]
-            # Check basic private/loopback/link-local patterns
+            ip_str = item[4][0].split("%")[0]
             if not allow_test_loopback:
+                ip_obj = ipaddress.ip_address(ip_str)
+                if getattr(ip_obj, "ipv4_mapped", None):
+                    ip_obj = ip_obj.ipv4_mapped
+                cgnat = ipaddress.ip_network("100.64.0.0/10")
                 if (
-                    ip_str.startswith("127.")
-                    or ip_str.startswith("10.")
-                    or ip_str.startswith("192.168.")
-                    or ip_str.startswith("169.254.")
-                    or ip_str == "::1"
-                    or (ip_str.startswith("172.") and 16 <= int(ip_str.split(".")[1]) <= 31)
+                    ip_obj.is_private
+                    or ip_obj.is_loopback
+                    or ip_obj.is_link_local
+                    or ip_obj.is_reserved
+                    or ip_obj.is_multicast
+                    or ip_obj.is_unspecified
+                    or (isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in cgnat)
                 ):
                     return False, f"Blocked private/reserved IP: {ip_str}"
     except socket.gaierror:
@@ -1081,10 +1159,14 @@ class LeadDiscoveryService:
         allow_test_loopback: bool = False,
         key_manager: Optional[Any] = None,
     ):
-        self.storage_path = storage_path or settings.DISCOVERY_STORAGE_FILE
+        self.storage_path = settings.DISCOVERY_STORAGE_FILE if storage_path is None else storage_path
         self.allow_test_loopback = allow_test_loopback
         self.key_manager = key_manager or get_key_manager(settings)
         self._provider_status: Dict[str, Dict[str, Any]] = {}
+        self._searched_combos: Set[Tuple[str, str]] = set()
+        self._hydrated_jobs: Set[str] = set()
+        self._external_jobs: Set[str] = set()
+        self._running_jobs: Set[str] = set()
         self._init_providers()
         self._jobs: Dict[str, Dict[str, Any]] = self._load_jobs()
 
@@ -1097,6 +1179,7 @@ class LeadDiscoveryService:
         hasdata_pool = km.get_pool("hasdata")
         outscraper_pool = km.get_pool("outscraper")
         hunter_pool = km.get_pool("hunter")
+        scrapedo_pool = km.get_pool("scrape_do")
 
         serper_conf = (serper_pool.is_configured() if serper_pool else False) or bool(getattr(settings, "SERPER_API_KEY", ""))
         treg_conf = (treg_pool.is_configured() if treg_pool else False) or bool(getattr(settings, "TREG_API_TOKEN", "") or getattr(settings, "TREG_API_KEY", ""))
@@ -1106,6 +1189,7 @@ class LeadDiscoveryService:
         hasdata_conf = (hasdata_pool.is_configured() if hasdata_pool else False) or bool(getattr(settings, "HASDATA_API_KEY", ""))
         outscraper_conf = (outscraper_pool.is_configured() if outscraper_pool else False) or bool(getattr(settings, "OUTSCRAPER_API_KEY", ""))
         hunter_conf = (hunter_pool.is_configured() if hunter_pool else False) or bool(getattr(settings, "HUNTER_API_KEY", ""))
+        scrapedo_conf = scrapedo_pool.is_configured() if scrapedo_pool else False
 
         self._provider_status = {
             "serper": {
@@ -1148,6 +1232,33 @@ class LeadDiscoveryService:
                 "key_masked": self._mask_key(getattr(settings, "TREG_API_TOKEN", "") or (treg_pool.keys[0].secret if treg_pool and treg_pool.keys else "")),
                 "last_error": None,
             },
+            "scrape_do": {
+                "status": ProviderStatus.AVAILABLE if scrapedo_conf else ProviderStatus.DISABLED,
+                "configured": scrapedo_conf,
+                "key_masked": self._mask_key(
+                    scrapedo_pool.keys[0].secret if scrapedo_pool and scrapedo_pool.keys else ""
+                ),
+                "last_error": None,
+            },
+            # GitHub open-source Google Maps scrapers (local subprocess, no API key needed)
+            "gosom_gmaps": {
+                "status": ProviderStatus.AVAILABLE,
+                "configured": True,
+                "key_masked": "N/A (open-source CLI)",
+                "last_error": None,
+            },
+            "botasaurus_gmaps": {
+                "status": ProviderStatus.AVAILABLE,
+                "configured": True,
+                "key_masked": "N/A (open-source CLI)",
+                "last_error": None,
+            },
+            "mahanaicoach_gmaps": {
+                "status": ProviderStatus.AVAILABLE,
+                "configured": True,
+                "key_masked": "N/A (open-source CLI)",
+                "last_error": None,
+            },
             "http_direct": {
                 "status": ProviderStatus.AVAILABLE,
                 "configured": True,
@@ -1176,8 +1287,25 @@ class LeadDiscoveryService:
             return "***"
         return f"{key[:3]}...{key[-3:]}"
 
+    def _refresh_provider_availability(self, cooldown_seconds: float = 300.0) -> None:
+        """Auto-recover providers from transient TEMPORARILY_UNAVAILABLE after cooldown."""
+        import time
+        now_m = time.monotonic()
+        for v in self._provider_status.values():
+            if v.get("status") == ProviderStatus.TEMPORARILY_UNAVAILABLE and v.get("configured"):
+                since = v.get("unavailable_since")
+                if since is None:
+                    v["unavailable_since"] = now_m
+                elif now_m - since >= cooldown_seconds:
+                    v["status"] = ProviderStatus.AVAILABLE
+                    v["unavailable_since"] = None
+                    v["last_error"] = None
+            elif v.get("status") != ProviderStatus.TEMPORARILY_UNAVAILABLE:
+                v.pop("unavailable_since", None)
+
     def get_provider_statuses(self) -> Dict[str, Any]:
         """Return provider configuration status, health, and sanitized slot diagnostics."""
+        self._refresh_provider_availability()
         km = getattr(self, "key_manager", None) or get_key_manager(settings)
         pool_diags = km.get_all_diagnostics()
 
@@ -1207,26 +1335,351 @@ class LeadDiscoveryService:
             }
         return result
 
-    # ─── Job Persistence ──────────────────────────────────────────────────────
+    # ─── Job Persistence & Searched Ledger ────────────────────────────────────
+
+    @staticmethod
+    def _combo_key(kw: str, loc: str) -> Tuple[str, str]:
+        return (str(kw or "").strip().lower(), str(loc or "").strip().lower())
+
+    def _data_dir(self) -> str:
+        return f"{self.storage_path}.data" if self.storage_path else ""
+
+    def _job_data_path(self, job_id: str) -> str:
+        d = self._data_dir()
+        return os.path.join(d, f"{job_id}.json") if d else ""
+
+    def _searched_path(self) -> str:
+        return f"{self.storage_path}.searched.json" if self.storage_path else ""
+
+    @staticmethod
+    def _atomic_write_json(path: str, payload: Any, compact: bool = True) -> None:
+        if not path:
+            return
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp_path = f"{path}.tmp.{os.getpid()}"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            if compact:
+                json.dump(payload, f, separators=(",", ":"), default=str)
+            else:
+                json.dump(payload, f, indent=2, default=str)
+        os.replace(tmp_path, path)
+
+    @staticmethod
+    def _is_sendable_lead(lead: Dict[str, Any]) -> bool:
+        return (
+            not lead.get("is_quarantined", False)
+            and lead.get("email_business_association_status") in ("matched", "approved")
+            and lead.get("verification_status") != "candidate"
+            and lead.get("email_verification_status") == "valid"
+        )
+
+    def _compute_job_summary_fields(self, job: Dict[str, Any]) -> Dict[str, Any]:
+        kws = job.get("keywords")
+        locs = job.get("locations")
+        leads = job.get("discovered_leads")
+        combos = job.get("combinations")
+
+        if isinstance(kws, list):
+            job["keyword_count"] = len(kws)
+            job["keywords_preview"] = kws[:10]
+        else:
+            job.setdefault("keyword_count", 0)
+            job.setdefault("keywords_preview", [])
+
+        if isinstance(locs, list):
+            job["location_count"] = len(locs)
+            job["locations_preview"] = locs[:10]
+        else:
+            job.setdefault("location_count", 0)
+            job.setdefault("locations_preview", [])
+
+        if isinstance(combos, list):
+            job["combinations_count"] = len(combos)
+
+        if isinstance(leads, list):
+            job["discovered_leads_count"] = len(leads)
+            job["quarantined_leads_count"] = sum(1 for l in leads if l.get("is_quarantined", False))
+            job["sendable_leads_count"] = sum(1 for l in leads if self._is_sendable_lead(l))
+        else:
+            job.setdefault("discovered_leads_count", 0)
+            job.setdefault("quarantined_leads_count", 0)
+            job.setdefault("sendable_leads_count", 0)
+
+        job["errors_count"] = len(job.get("errors") or [])
+        return job
+
+    def _build_index_entry(self, job: Dict[str, Any]) -> Dict[str, Any]:
+        self._compute_job_summary_fields(job)
+        heavy_keys = {"discovered_leads", "combinations", "keywords", "locations", "provider_statuses"}
+        entry = {k: v for k, v in job.items() if k not in heavy_keys}
+        return entry
+
+    def _load_job_sidecar(self, job_id: str) -> Optional[Dict[str, Any]]:
+        path = self._job_data_path(job_id)
+        if not path or not os.path.exists(path):
+            return None
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as exc:
+            logger.warning("Could not read discovery job sidecar %s: %s", path, exc)
+            return None
+
+    def _ensure_job_hydrated(self, job_id: str) -> Optional[Dict[str, Any]]:
+        job = self._jobs.get(job_id)
+        if not job:
+            return None
+        if job_id in self._hydrated_jobs or not self.storage_path:
+            return job
+        sidecar = self._load_job_sidecar(job_id)
+        if sidecar:
+            for k in ("keywords", "locations", "combinations", "discovered_leads"):
+                if k in sidecar and sidecar[k] is not None:
+                    job[k] = sidecar[k]
+        else:
+            job.setdefault("keywords", [])
+            job.setdefault("locations", [])
+            job.setdefault("discovered_leads", [])
+        self._hydrated_jobs.add(job_id)
+        return job
+
+    def _extract_searched_from_job(self, job: Dict[str, Any]) -> None:
+        stats = job.get("stats") or {}
+        if stats.get("combinations_searched", 0) <= 0:
+            return
+        combos = job.get("combinations")
+        if isinstance(combos, list) and combos:
+            cur_idx = min(len(combos), max(0, job.get("current_combination_idx", 0)))
+            for pair in combos[:cur_idx]:
+                if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                    self._searched_combos.add(self._combo_key(pair[0], pair[1]))
+            return
+        kws = job.get("keywords") or []
+        locs = job.get("locations") or []
+        if not kws or not locs:
+            return
+        offset = max(0, job.get("batch_offset", 0))
+        cur_idx = min(len(kws) * len(locs), max(offset, job.get("current_combination_idx", offset)))
+        loc_len = len(locs)
+        for i in range(offset, cur_idx):
+            k_i, l_i = divmod(i, loc_len)
+            self._searched_combos.add(self._combo_key(kws[k_i], locs[l_i]))
+
+    def _save_searched_combos(self) -> None:
+        sp = self._searched_path()
+        if not sp:
+            return
+        try:
+            payload = sorted([k, l] for (k, l) in self._searched_combos)
+            self._atomic_write_json(sp, payload, compact=True)
+        except Exception as exc:
+            logger.error("Failed to save searched combinations ledger to %s: %s", sp, exc)
 
     def _load_jobs(self) -> Dict[str, Dict[str, Any]]:
-        if os.path.exists(self.storage_path):
-            try:
-                with open(self.storage_path, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception as exc:
-                logger.warning("Could not read discovery jobs file %s: %s", self.storage_path, exc)
-        return {}
+        if not self.storage_path or not os.path.exists(self.storage_path):
+            return {}
+        try:
+            with open(self.storage_path, "r", encoding="utf-8") as f:
+                raw_jobs = json.load(f)
+        except Exception as exc:
+            logger.warning("Could not read discovery jobs file %s: %s", self.storage_path, exc)
+            return {}
 
-    def _save_jobs(self):
+        if not isinstance(raw_jobs, dict):
+            return {}
+
+        sp = self._searched_path()
+        searched_loaded = False
+        if sp and os.path.exists(sp):
+            try:
+                with open(sp, "r", encoding="utf-8") as f:
+                    pairs = json.load(f)
+                if isinstance(pairs, list):
+                    for pair in pairs:
+                        if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                            self._searched_combos.add(self._combo_key(pair[0], pair[1]))
+                    searched_loaded = True
+            except Exception as exc:
+                logger.warning("Could not read searched combinations ledger %s: %s", sp, exc)
+
+        migrated = False
+        index_jobs: Dict[str, Dict[str, Any]] = {}
+        for jid, job in raw_jobs.items():
+            if not isinstance(job, dict):
+                continue
+            has_inline_heavy = (
+                "discovered_leads" in job
+                or "keywords" in job
+                or "locations" in job
+                or "combinations" in job
+            )
+            sidecar_path = self._job_data_path(jid)
+            if has_inline_heavy:
+                self._compute_job_summary_fields(job)
+                if not searched_loaded:
+                    self._extract_searched_from_job(job)
+                if sidecar_path:
+                    heavy_payload = {
+                        "keywords": job.get("keywords", []),
+                        "locations": job.get("locations", []),
+                        "combinations": job.get("combinations"),
+                        "discovered_leads": job.get("discovered_leads", []),
+                    }
+                    try:
+                        self._atomic_write_json(sidecar_path, heavy_payload, compact=True)
+                        migrated = True
+                    except Exception as exc:
+                        logger.warning("Sidecar write failed for %s: %s", jid, exc)
+                index_jobs[jid] = self._build_index_entry(job)
+                self._external_jobs.add(jid)
+            else:
+                self._compute_job_summary_fields(job)
+                index_jobs[jid] = job
+                self._external_jobs.add(jid)
+                if not searched_loaded and (job.get("stats") or {}).get("combinations_searched", 0) > 0:
+                    sidecar = self._load_job_sidecar(jid)
+                    if sidecar:
+                        temp_job = {**job, **sidecar}
+                        self._extract_searched_from_job(temp_job)
+
+        if not searched_loaded and self._searched_combos:
+            self._save_searched_combos()
+
+        if migrated:
+            try:
+                self._atomic_write_json(self.storage_path, index_jobs, compact=True)
+            except Exception as exc:
+                logger.warning("Failed to rewrite migrated jobs index: %s", exc)
+
+        return index_jobs
+
+    def _save_jobs(self, job_id: Optional[str] = None, save_searched: bool = False):
+        if not self.storage_path:
+            return
         try:
             os.makedirs(os.path.dirname(self.storage_path) or ".", exist_ok=True)
-            with open(self.storage_path, "w", encoding="utf-8") as f:
-                json.dump(self._jobs, f, indent=2, default=str)
+            target_ids = [job_id] if job_id else list(self._hydrated_jobs)
+            for jid in target_ids:
+                job = self._jobs.get(jid)
+                if not job:
+                    continue
+                if jid in self._hydrated_jobs:
+                    sidecar_path = self._job_data_path(jid)
+                    heavy_payload = {
+                        "keywords": job.get("keywords", []),
+                        "locations": job.get("locations", []),
+                        "combinations": job.get("combinations"),
+                        "discovered_leads": job.get("discovered_leads", []),
+                    }
+                    self._atomic_write_json(sidecar_path, heavy_payload, compact=True)
+                    self._external_jobs.add(jid)
+
+            index_payload = {jid: self._build_index_entry(j) for jid, j in self._jobs.items()}
+            self._atomic_write_json(self.storage_path, index_payload, compact=True)
+            if save_searched:
+                self._save_searched_combos()
         except Exception as exc:
             logger.error("Failed to save discovery jobs to %s: %s", self.storage_path, exc)
 
     # ─── Combinations & Budget ────────────────────────────────────────────────
+
+    def _resolve_active_lists(
+        self,
+        keywords: List[str],
+        locations: List[str],
+        mode: str = "uploaded_only",
+    ) -> Tuple[List[str], List[str]]:
+        active_kws = list(keywords)
+        active_locs = list(locations)
+
+        if mode == "presets_only":
+            active_kws = list(DEFAULT_PRESET_KEYWORDS)
+            active_locs = list(DEFAULT_PRESET_LOCATIONS)
+        elif mode == "combine":
+            seen_k = {k.lower() for k in active_kws}
+            for pk in DEFAULT_PRESET_KEYWORDS:
+                if pk.lower() not in seen_k:
+                    active_kws.append(pk)
+                    seen_k.add(pk.lower())
+            seen_l = {l.lower() for l in active_locs}
+            for pl in DEFAULT_PRESET_LOCATIONS:
+                if pl.lower() not in seen_l:
+                    active_locs.append(pl)
+                    seen_l.add(pl.lower())
+
+        return active_kws, active_locs
+
+    def _get_reserved_combos(self, exclude_job_id: Optional[str] = None) -> Set[Tuple[str, str]]:
+        """Return unsearched (kw, loc) pairs currently reserved in pending/running/paused batches."""
+        reserved: Set[Tuple[str, str]] = set()
+        active_states = {JobStatus.PENDING.value, JobStatus.RUNNING.value, JobStatus.PAUSED.value}
+        for jid, j in self._jobs.items():
+            if exclude_job_id and jid == exclude_job_id:
+                continue
+            if j.get("status") not in active_states:
+                continue
+            full_job = self._ensure_job_hydrated(jid) if jid not in self._hydrated_jobs else j
+            if not full_job:
+                continue
+            combos = full_job.get("combinations")
+            if isinstance(combos, list) and combos:
+                cur = max(0, full_job.get("current_combination_idx", 0))
+                for pair in combos[cur:]:
+                    if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                        reserved.add(self._combo_key(pair[0], pair[1]))
+            else:
+                kws = full_job.get("keywords") or []
+                locs = full_job.get("locations") or []
+                if kws and locs:
+                    cur = max(0, full_job.get("current_combination_idx", full_job.get("batch_offset", 0)))
+                    budget = full_job.get("effective_budget", len(kws) * len(locs))
+                    offset = full_job.get("batch_offset", 0)
+                    end = min(len(kws) * len(locs), offset + budget)
+                    loc_len = len(locs)
+                    for i in range(cur, end):
+                        k_i, l_i = divmod(i, loc_len)
+                        reserved.add(self._combo_key(kws[k_i], locs[l_i]))
+        return reserved
+
+    def get_pool_coverage(
+        self,
+        keywords: List[str],
+        locations: List[str],
+        mode: str = "uploaded_only",
+    ) -> Dict[str, Any]:
+        """Compute O(|searched| + |reserved|) pool coverage without materializing K*L."""
+        active_kws, active_locs = self._resolve_active_lists(keywords, locations, mode)
+        kw_set = {k.strip().lower() for k in active_kws if k and k.strip()}
+        loc_set = {l.strip().lower() for l in active_locs if l and l.strip()}
+        total_combinations = len(active_kws) * len(active_locs)
+
+        if not kw_set or not loc_set:
+            return {
+                "total_combinations": total_combinations,
+                "already_searched_count": 0,
+                "queued_combinations_count": 0,
+                "never_searched_count": 0,
+                "global_searched_total": len(self._searched_combos),
+            }
+
+        already_searched = sum(
+            1 for (k, l) in self._searched_combos if k in kw_set and l in loc_set
+        )
+        reserved = self._get_reserved_combos()
+        queued = sum(
+            1
+            for (k, l) in reserved
+            if k in kw_set and l in loc_set and (k, l) not in self._searched_combos
+        )
+        never_searched = max(0, total_combinations - already_searched - queued)
+
+        return {
+            "total_combinations": total_combinations,
+            "already_searched_count": already_searched,
+            "queued_combinations_count": queued,
+            "never_searched_count": never_searched,
+            "global_searched_total": len(self._searched_combos),
+        }
 
     def calculate_combinations(
         self,
@@ -1240,44 +1693,26 @@ class LeadDiscoveryService:
         Calculate total search combinations and enforce configured safety limits.
         Modes: 'uploaded_only', 'presets_only', 'combine', 'replace'
         """
-        active_kws = list(keywords)
-        active_locs = list(locations)
-
-        if mode == "presets_only":
-            active_kws = list(DEFAULT_PRESET_KEYWORDS)
-            active_locs = list(DEFAULT_PRESET_LOCATIONS)
-        elif mode == "combine":
-            # Merge case-insensitively
-            seen_k = {k.lower() for k in active_kws}
-            for pk in DEFAULT_PRESET_KEYWORDS:
-                if pk.lower() not in seen_k:
-                    active_kws.append(pk)
-                    seen_k.add(pk.lower())
-            seen_l = {l.lower() for l in active_locs}
-            for pl in DEFAULT_PRESET_LOCATIONS:
-                if pl.lower() not in seen_l:
-                    active_locs.append(pl)
-                    seen_l.add(pl.lower())
+        active_kws, active_locs = self._resolve_active_lists(keywords, locations, mode)
 
         total_combinations = len(active_kws) * len(active_locs)
         max_allowed = getattr(settings, "DISCOVERY_MAX_COMBINATIONS_LIMIT", 500)
+        if mode == "presets_only":
+            max_allowed = max(max_allowed, total_combinations)
         offset = max(0, batch_offset or 0)
         remaining = max(0, total_combinations - offset)
 
         budget = custom_budget if custom_budget and custom_budget > 0 else total_combinations
-        exceeds_safety_limit = total_combinations > max_allowed and (budget > max_allowed)
+        exceeds_safety_limit = (mode != "presets_only") and (total_combinations > max_allowed and budget > max_allowed)
         effective_budget = min(budget, remaining) if remaining > 0 else 0
 
         batch_start = (offset + 1) if (total_combinations > 0 and effective_budget > 0) else 0
         batch_end = min(total_combinations, offset + effective_budget)
-        # step_size is the configured navigation budget (unclamped), so that total_batches and
-        # current_batch_num are consistent across all batches including the last partial batch.
-        # effective_budget is the actual run count for this batch (may be smaller on the last batch);
-        # it must NOT be used as the step size or the final-batch batch-number will be wrong.
-        # max_allowed is the hard per-job execution cap and is never the pagination step size.
         step_size = budget if budget > 0 else max_allowed
         total_batches = max(1, -(-total_combinations // step_size)) if total_combinations > 0 else 1
         current_batch_num = (offset // step_size) + 1 if step_size > 0 else 1
+
+        coverage = self.get_pool_coverage(keywords, locations, mode=mode)
 
         return {
             "mode": mode,
@@ -1294,6 +1729,7 @@ class LeadDiscoveryService:
             "exceeds_safety_limit": exceeds_safety_limit,
             "keywords": active_kws,
             "locations": active_locs,
+            **coverage,
         }
 
     # ─── Provider Calling & Failover ──────────────────────────────────────────
@@ -1603,6 +2039,233 @@ class LeadDiscoveryService:
             except Exception as exc:
                 self._provider_status["outscraper"]["status"] = ProviderStatus.TEMPORARILY_UNAVAILABLE
                 self._provider_status["outscraper"]["last_error"] = str(exc)
+
+        # 6. Scrape.do (HTTP Proxy - Google Search local results)
+        scrapedo_pool = km.get_pool("scrape_do")
+        if scrapedo_pool and scrapedo_pool.is_configured() and not scrapedo_pool.shared_quota_exhausted:
+            attempts = 0
+            max_scrapedo_attempts = max(1, len(scrapedo_pool.keys))
+            while attempts < max_scrapedo_attempts:
+                attempts += 1
+                key_item = await scrapedo_pool.get_next_key()
+                if not key_item:
+                    break
+                prov_key, slot_id = key_item
+                try:
+                    import re as _re
+                    # Use Google Local Search (tbm=lcl) which returns structured HTML
+                    local_search_url = (
+                        "https://www.google.com/search"
+                        f"?q={urllib.parse.quote(query)}&tbm=lcl"
+                    )
+                    scrape_url = (
+                        f"https://api.scrape.do"
+                        f"?token={prov_key.secret}"
+                        f"&url={urllib.parse.quote(local_search_url)}"
+                        "&super=true"
+                    )
+                    async with session.get(scrape_url, timeout=35) as resp:
+                        retry_after = resp.headers.get("Retry-After")
+                        ra_val = float(retry_after) if retry_after and retry_after.isdigit() else None
+                        err_text = ""
+                        if resp.status != 200:
+                            err_text = await _extract_resp_text(resp)
+                        is_quota = (resp.status == 402) or any(
+                            q in err_text.lower() for q in ("quota", "credit", "limit exceeded")
+                        )
+                        scrapedo_pool.report_result(
+                            prov_key, resp.status,
+                            retry_after=ra_val, error_message=err_text, quota_exhausted=is_quota,
+                        )
+                        if resp.status == 200:
+                            html = await resp.text()
+                            # Pattern 1: span class r (Google Local Pack listing titles)
+                            names_local = _re.findall(r'<span class="[^"]*OSrXXb[^"]*"[^>]*>([^<]+)', html)
+                            # Pattern 2: h3 headings for local results
+                            names_h3 = _re.findall(r'<h3[^>]*class="[^"]*"[^>]*>([^<]{5,80})', html)
+                            # Pattern 3: span role=heading in local cards
+                            names_heading = _re.findall(r'<span[^>]*role="heading"[^>]*>([^<]{5,80})', html)
+                            # Merge, deduplicate, filter noise & review snippets
+                            _noise_words = {
+                                "google", "search", "menu", "map", "direction", "website",
+                                "review", "photo", "call", "hour", "address", "open", "close",
+                                "javascript", "window", "function", "undefined",
+                            }
+                            seen: set = set()
+                            names_all = []
+                            for n in (names_local + names_h3 + names_heading):
+                                n = n.strip()
+                                nl = n.lower()
+                                # Reject review snippets: start with quote char or contain sentence punctuation
+                                if n.startswith('"') or n.startswith("'") or n.startswith("\u201c"):
+                                    continue
+                                # Reject sentence-like strings (contain period/comma mid-text or > 5 words)
+                                word_count = len(n.split())
+                                if word_count > 7:
+                                    continue
+                                # Reject if contains common review/sentence words
+                                _review_signals = {
+                                    "was very", "done here", "had my", "process was", "i had",
+                                    "he was", "she was", "they were", "smoothly", "painless",
+                                    "friendly", "hassle", "smooth", "extraction", "procedure",
+                                    "treatment", "advised", "symptoms", "confidence", "flaunt",
+                                }
+                                if any(sig in nl for sig in _review_signals):
+                                    continue
+                                if (n and len(n) >= 4 and len(n) <= 80
+                                        and not any(w in nl for w in _noise_words)
+                                        and n not in seen):
+                                    seen.add(n)
+                                    names_all.append(n)
+                            if names_all:
+                                return [
+                                    {
+                                        "name": n,
+                                        "website": "",
+                                        "phone": None,
+                                        "email": None,
+                                        "source": "scrape_do",
+                                        "endpoint": "google_local_search",
+                                        "key_slot": slot_id,
+                                        "account_id": prov_key.account_id,
+                                        "quota_scope": prov_key.quota_scope.scope_id,
+                                        "method": "html_proxy_local",
+                                    }
+                                    for n in names_all[:20]
+                                ], "scrape_do", "html_proxy_local"
+                        if resp.status in (401, 403) or is_quota:
+                            if scrapedo_pool.shared_quota_exhausted:
+                                break
+                            continue
+                except Exception as exc:
+                    scrapedo_pool.report_result(prov_key, 500, error_message=str(exc))
+                    break
+
+        # 7. GitHub open-source Google Maps scrapers (subprocess wrappers)
+        # gosom/google-maps-scraper — Go CLI
+        gosom_bin = getattr(settings, "GOSOM_GMAPS_BIN", "") or os.environ.get("GOSOM_GMAPS_BIN", "")
+        if gosom_bin and os.path.isfile(gosom_bin) and self._provider_status.get("gosom_gmaps", {}).get("status") == ProviderStatus.AVAILABLE:
+            try:
+                import asyncio as _asyncio
+                proc = await _asyncio.create_subprocess_exec(
+                    gosom_bin, "-input", f"{keyword},{city}", "-exit-on-inactivity", "5s",
+                    stdout=_asyncio.subprocess.PIPE, stderr=_asyncio.subprocess.PIPE,
+                )
+                try:
+                    stdout, _ = await _asyncio.wait_for(proc.communicate(), timeout=60)
+                except _asyncio.TimeoutError:
+                    proc.kill()
+                    stdout = b""
+                raw_lines = (stdout or b"").decode("utf-8", errors="ignore").splitlines()
+                places_gosom = []
+                for line in raw_lines:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    try:
+                        item = json.loads(line)
+                        places_gosom.append({
+                            "name": (item.get("title") or item.get("name", "")).strip(),
+                            "website": clean_website(item.get("website") or item.get("webSite", "")),
+                            "phone": item.get("phone"),
+                            "email": extract_email(json.dumps(item)),
+                            "source": "gosom_gmaps",
+                            "endpoint": "github_cli",
+                            "key_slot": 0,
+                            "method": "oss_cli",
+                        })
+                    except (json.JSONDecodeError, ValueError):
+                        continue
+                if places_gosom:
+                    return places_gosom, "gosom_gmaps", "oss_cli"
+            except Exception as exc:
+                logger.warning("gosom gmaps scraper error: %s", exc)
+                self._provider_status["gosom_gmaps"]["status"] = ProviderStatus.TEMPORARILY_UNAVAILABLE
+                self._provider_status["gosom_gmaps"]["last_error"] = str(exc)
+
+        # omkarcloud/google-maps-scraper — Botasaurus CLI
+        botasaurus_bin = getattr(settings, "BOTASAURUS_GMAPS_BIN", "") or os.environ.get("BOTASAURUS_GMAPS_BIN", "")
+        if botasaurus_bin and os.path.isfile(botasaurus_bin) and self._provider_status.get("botasaurus_gmaps", {}).get("status") == ProviderStatus.AVAILABLE:
+            try:
+                import asyncio as _asyncio
+                proc = await _asyncio.create_subprocess_exec(
+                    botasaurus_bin, "--queries", f"{keyword} {city}", "--max", "20", "--format", "json",
+                    stdout=_asyncio.subprocess.PIPE, stderr=_asyncio.subprocess.PIPE,
+                )
+                try:
+                    stdout, _ = await _asyncio.wait_for(proc.communicate(), timeout=120)
+                except _asyncio.TimeoutError:
+                    proc.kill()
+                    stdout = b""
+                raw = (stdout or b"").decode("utf-8", errors="ignore").strip()
+                if raw:
+                    try:
+                        items = json.loads(raw)
+                        if isinstance(items, dict):
+                            items = items.get("data", items.get("results", []))
+                        places_botasaurus = [
+                            {
+                                "name": (i.get("name") or i.get("title", "")).strip(),
+                                "website": clean_website(i.get("website") or i.get("link", "")),
+                                "phone": i.get("phone"),
+                                "email": extract_email(json.dumps(i)),
+                                "source": "botasaurus_gmaps",
+                                "endpoint": "github_cli",
+                                "key_slot": 0,
+                                "method": "oss_cli",
+                            }
+                            for i in items if isinstance(i, dict)
+                        ]
+                        if places_botasaurus:
+                            return places_botasaurus, "botasaurus_gmaps", "oss_cli"
+                    except (json.JSONDecodeError, ValueError):
+                        pass
+            except Exception as exc:
+                logger.warning("botasaurus gmaps scraper error: %s", exc)
+                self._provider_status["botasaurus_gmaps"]["status"] = ProviderStatus.TEMPORARILY_UNAVAILABLE
+                self._provider_status["botasaurus_gmaps"]["last_error"] = str(exc)
+
+        # Mahanaicoach/google-maps-scraper-kit
+        mahanai_bin = getattr(settings, "MAHANAI_GMAPS_BIN", "") or os.environ.get("MAHANAI_GMAPS_BIN", "")
+        if mahanai_bin and os.path.isfile(mahanai_bin) and self._provider_status.get("mahanaicoach_gmaps", {}).get("status") == ProviderStatus.AVAILABLE:
+            try:
+                import asyncio as _asyncio
+                proc = await _asyncio.create_subprocess_exec(
+                    mahanai_bin, "--query", f"{keyword} {city}", "--limit", "20",
+                    stdout=_asyncio.subprocess.PIPE, stderr=_asyncio.subprocess.PIPE,
+                )
+                try:
+                    stdout, _ = await _asyncio.wait_for(proc.communicate(), timeout=120)
+                except _asyncio.TimeoutError:
+                    proc.kill()
+                    stdout = b""
+                raw = (stdout or b"").decode("utf-8", errors="ignore").strip()
+                if raw:
+                    try:
+                        items = json.loads(raw)
+                        if isinstance(items, dict):
+                            items = items.get("data", items.get("results", items.get("businesses", [])))
+                        places_mahanai = [
+                            {
+                                "name": (i.get("name") or i.get("title", "")).strip(),
+                                "website": clean_website(i.get("website") or i.get("url", "")),
+                                "phone": i.get("phone"),
+                                "email": extract_email(json.dumps(i)),
+                                "source": "mahanaicoach_gmaps",
+                                "endpoint": "github_cli",
+                                "key_slot": 0,
+                                "method": "oss_cli",
+                            }
+                            for i in items if isinstance(i, dict)
+                        ]
+                        if places_mahanai:
+                            return places_mahanai, "mahanaicoach_gmaps", "oss_cli"
+                    except (json.JSONDecodeError, ValueError):
+                        pass
+            except Exception as exc:
+                logger.warning("mahanaicoach gmaps scraper error: %s", exc)
+                self._provider_status["mahanaicoach_gmaps"]["status"] = ProviderStatus.TEMPORARILY_UNAVAILABLE
+                self._provider_status["mahanaicoach_gmaps"]["last_error"] = str(exc)
 
         return [], "none", "no_results"
 
@@ -2359,6 +3022,14 @@ class LeadDiscoveryService:
 
     # ─── Job Management & Execution ───────────────────────────────────────────
 
+    def _next_batch_sequence(self) -> int:
+        max_num = 0
+        for j in self._jobs.values():
+            bn = j.get("batch_number")
+            if isinstance(bn, int) and bn > max_num:
+                max_num = bn
+        return max(max_num, len(self._jobs)) + 1
+
     def create_job(
         self,
         keywords: List[str],
@@ -2366,6 +3037,7 @@ class LeadDiscoveryService:
         mode: str = "uploaded_only",
         budget: Optional[int] = None,
         batch_offset: Optional[int] = 0,
+        batch_name: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Initialize and persist a new discovery job configuration."""
         import uuid
@@ -2381,13 +3053,18 @@ class LeadDiscoveryService:
         job_id = f"disc_{uuid.uuid4().hex[:12]}"
         now = datetime.now(timezone.utc).isoformat()
         offset = combo_info["batch_offset"]
+        seq_num = self._next_batch_sequence()
 
         job = {
             "job_id": job_id,
+            "batch_name": batch_name or f"Batch #{seq_num}",
+            "batch_number": seq_num,
+            "is_batch_mode": False,
             "status": JobStatus.PENDING.value,
             "mode": mode,
             "created_at": now,
             "updated_at": now,
+            "started_at": None,
             "completed_at": None,
             "keywords": combo_info["keywords"],
             "locations": combo_info["locations"],
@@ -2411,12 +3088,276 @@ class LeadDiscoveryService:
             "errors": [],
         }
 
+        self._compute_job_summary_fields(job)
         self._jobs[job_id] = job
-        self._save_jobs()
+        self._hydrated_jobs.add(job_id)
+        self._save_jobs(job_id=job_id)
         return job
 
+    def create_batches(
+        self,
+        keywords: List[str],
+        locations: List[str],
+        mode: str = "uploaded_only",
+        batch_size: int = 100,
+        num_batches: int = 5,
+        only_unsearched: bool = True,
+        pairing_order: str = "keyword_first",
+        batch_name_prefix: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Create up to `num_batches` batches of `batch_size` combinations each,
+        selecting only never-searched (and unqueued) combinations when `only_unsearched=True`.
+        Operates lazily in O(needed) time without materializing K*L in memory.
+        """
+        import uuid
+
+        active_kws, active_locs = self._resolve_active_lists(keywords, locations, mode)
+        if not active_kws or not active_locs:
+            raise ValueError("Please provide at least one keyword and one location.")
+
+        max_allowed = getattr(settings, "DISCOVERY_MAX_COMBINATIONS_LIMIT", 500)
+        if batch_size < 1 or batch_size > max_allowed:
+            raise ValueError(f"Batch size must be between 1 and {max_allowed} combinations.")
+        if num_batches < 1 or num_batches > 25:
+            raise ValueError("Number of batches per request must be between 1 and 25.")
+
+        excluded: Set[Tuple[str, str]] = set()
+        if only_unsearched:
+            excluded = set(self._searched_combos) | self._get_reserved_combos()
+
+        target_total = batch_size * num_batches
+        collected: List[List[str]] = []
+
+        if pairing_order == "location_first":
+            outer = ((kw, loc) for loc in active_locs for kw in active_kws)
+        else:
+            outer = ((kw, loc) for kw in active_kws for loc in active_locs)
+
+        for kw, loc in outer:
+            key = self._combo_key(kw, loc)
+            if not key[0] or not key[1]:
+                continue
+            if only_unsearched and key in excluded:
+                continue
+            excluded.add(key)
+            collected.append([kw, loc])
+            if len(collected) >= target_total:
+                break
+
+        if not collected:
+            raise ValueError(
+                "All combinations in this keyword & location pool have already been searched or queued in existing batches."
+            )
+
+        group_id = f"grp_{uuid.uuid4().hex[:8]}"
+        now = datetime.now(timezone.utc).isoformat()
+        seq_start = self._next_batch_sequence()
+        created_summaries: List[Dict[str, Any]] = []
+
+        actual_batches = -(-len(collected) // batch_size)
+        for b_idx in range(actual_batches):
+            chunk = collected[b_idx * batch_size : (b_idx + 1) * batch_size]
+            if not chunk:
+                continue
+
+            # Extract unique keywords and locations actually present in this batch
+            seen_k: Set[str] = set()
+            batch_kws: List[str] = []
+            seen_l: Set[str] = set()
+            batch_locs: List[str] = []
+            for kw, loc in chunk:
+                kl = kw.strip().lower()
+                if kl not in seen_k:
+                    seen_k.add(kl)
+                    batch_kws.append(kw)
+                ll = loc.strip().lower()
+                if ll not in seen_l:
+                    seen_l.add(ll)
+                    batch_locs.append(loc)
+
+            seq_num = seq_start + b_idx
+            label_base = batch_name_prefix.strip() if batch_name_prefix and batch_name_prefix.strip() else f"Batch #{seq_num}"
+            batch_name = f"{label_base} ({b_idx + 1}/{actual_batches})" if (batch_name_prefix and actual_batches > 1) else label_base
+            job_id = f"disc_{uuid.uuid4().hex[:12]}"
+
+            job = {
+                "job_id": job_id,
+                "batch_name": batch_name,
+                "batch_number": seq_num,
+                "batch_group_id": group_id,
+                "is_batch_mode": True,
+                "only_unsearched": only_unsearched,
+                "pairing_order": pairing_order,
+                "status": JobStatus.PENDING.value,
+                "mode": mode,
+                "created_at": now,
+                "updated_at": now,
+                "started_at": None,
+                "completed_at": None,
+                "keywords": batch_kws,
+                "locations": batch_locs,
+                "combinations": chunk,
+                "total_combinations": len(chunk),
+                "effective_budget": len(chunk),
+                "batch_offset": 0,
+                "batch_start": 1,
+                "batch_end": len(chunk),
+                "total_batches": actual_batches,
+                "current_batch_num": b_idx + 1,
+                "current_combination_idx": 0,
+                "discovered_leads": [],
+                "stats": {
+                    "combinations_searched": 0,
+                    "businesses_discovered": 0,
+                    "outdated_or_dead_found": 0,
+                    "modern_skipped": 0,
+                    "emails_extracted": 0,
+                },
+                "provider_statuses": self.get_provider_statuses(),
+                "errors": [],
+            }
+
+            self._compute_job_summary_fields(job)
+            self._jobs[job_id] = job
+            self._hydrated_jobs.add(job_id)
+            self._save_jobs(job_id=job_id)
+            created_summaries.append(self._build_index_entry(job))
+
+        pool_stats = self.get_pool_coverage(keywords, locations, mode=mode)
+        return {
+            "created_count": len(created_summaries),
+            "total_combinations_assigned": len(collected),
+            "batch_group_id": group_id,
+            "batches": created_summaries,
+            "pool_stats": pool_stats,
+        }
+
     def get_job(self, job_id: str) -> Optional[Dict[str, Any]]:
-        return self._jobs.get(job_id)
+        return self._ensure_job_hydrated(job_id)
+
+    def get_job_summary(self, job_id: str) -> Optional[Dict[str, Any]]:
+        job = self._jobs.get(job_id)
+        if not job:
+            return None
+        return self._build_index_entry(job)
+
+    def list_job_summaries(self) -> List[Dict[str, Any]]:
+        """Return lightweight batch/job summaries sorted newest/most-recently-updated first."""
+        summaries = [self._build_index_entry(j) for j in self._jobs.values()]
+        summaries.sort(
+            key=lambda x: (
+                0 if x.get("status") == JobStatus.RUNNING.value else (1 if x.get("status") == JobStatus.PAUSED.value else 2),
+                x.get("created_at") or "",
+            ),
+            reverse=False,
+        )
+        # Keep active first, then sort remaining newest-first by created_at/updated_at
+        active = [s for s in summaries if s.get("status") in (JobStatus.RUNNING.value, JobStatus.PAUSED.value)]
+        active.sort(key=lambda x: x.get("updated_at") or x.get("created_at") or "", reverse=True)
+        rest = [s for s in summaries if s.get("status") not in (JobStatus.RUNNING.value, JobStatus.PAUSED.value)]
+        rest.sort(key=lambda x: x.get("created_at") or "", reverse=True)
+        return active + rest
+
+    def get_job_results_paginated(
+        self,
+        job_id: str,
+        page: int = 1,
+        page_size: int = 50,
+        search: str = "",
+        lead_filter: str = "all",
+    ) -> Dict[str, Any]:
+        """Return paginated leads, keywords/locations list, and combination status for a batch."""
+        job = self.get_job(job_id)
+        if not job:
+            raise KeyError("Job not found")
+
+        raw_leads = job.get("discovered_leads", [])
+        q = (search or "").strip().lower()
+        filtered = []
+        for l in raw_leads:
+            if lead_filter == "sendable" and not self._is_sendable_lead(l):
+                continue
+            elif lead_filter == "quarantined" and not l.get("is_quarantined", False):
+                continue
+            elif lead_filter == "outdated" and l.get("site_classification") != "outdated_website":
+                continue
+            elif lead_filter == "dead" and l.get("site_classification") != "dead_website":
+                continue
+            if q:
+                haystack = (
+                    f"{l.get('business_name', '')} {l.get('email', '')} "
+                    f"{l.get('website', '')} {l.get('matched_keyword', '')} "
+                    f"{l.get('matched_location', '')}"
+                ).lower()
+                if q not in haystack:
+                    continue
+            filtered.append(l)
+
+        total_filtered = len(filtered)
+        start = max(0, (page - 1) * page_size)
+        paged_leads = filtered[start : start + page_size]
+
+        # Build sample/list of combinations in this batch
+        combos_raw = job.get("combinations")
+        cur_idx = job.get("current_combination_idx", 0)
+        offset = job.get("batch_offset", 0)
+        budget = job.get("effective_budget", 0)
+        kws = job.get("keywords", [])
+        locs = job.get("locations", [])
+
+        batch_combos_preview = []
+        if isinstance(combos_raw, list) and combos_raw:
+            for i, pair in enumerate(combos_raw[:500]):
+                if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                    batch_combos_preview.append({
+                        "index": i + 1,
+                        "keyword": pair[0],
+                        "location": pair[1],
+                        "status": "searched" if i < cur_idx else "pending",
+                    })
+        elif kws and locs and budget > 0:
+            loc_len = len(locs)
+            end_idx = min(len(kws) * loc_len, offset + budget)
+            for pos, i in enumerate(range(offset, min(end_idx, offset + 500))):
+                k_i, l_i = divmod(i, loc_len)
+                batch_combos_preview.append({
+                    "index": pos + 1,
+                    "keyword": kws[k_i],
+                    "location": locs[l_i],
+                    "status": "searched" if i < cur_idx else "pending",
+                })
+
+        # Extract unique keywords & locations actually covered in this batch's slice
+        if isinstance(combos_raw, list) and combos_raw:
+            unique_kws = kws
+            unique_locs = locs
+        else:
+            seen_k: Set[str] = set()
+            unique_kws = []
+            seen_l: Set[str] = set()
+            unique_locs = []
+            for c in batch_combos_preview:
+                if c["keyword"].lower() not in seen_k:
+                    seen_k.add(c["keyword"].lower())
+                    unique_kws.append(c["keyword"])
+                if c["location"].lower() not in seen_l:
+                    seen_l.add(c["location"].lower())
+                    unique_locs.append(c["location"])
+
+        summary = self._build_index_entry(job)
+        return {
+            "summary": summary,
+            "leads": paged_leads,
+            "leads_total": total_filtered,
+            "leads_unfiltered_total": len(raw_leads),
+            "page": page,
+            "page_size": page_size,
+            "keywords": unique_kws[:1000],
+            "locations": unique_locs[:1000],
+            "combinations": batch_combos_preview,
+            "errors": (job.get("errors") or [])[-50:],
+        }
 
     def pause_job(self, job_id: str) -> Dict[str, Any]:
         job = self.get_job(job_id)
@@ -2424,7 +3365,7 @@ class LeadDiscoveryService:
             raise KeyError("Job not found")
         job["status"] = JobStatus.PAUSED.value
         job["updated_at"] = datetime.now(timezone.utc).isoformat()
-        self._save_jobs()
+        self._save_jobs(job_id=job_id)
         return job
 
     def cancel_job(self, job_id: str) -> Dict[str, Any]:
@@ -2432,20 +3373,88 @@ class LeadDiscoveryService:
         if not job:
             raise KeyError("Job not found")
         job["status"] = JobStatus.CANCELLED.value
+        job["stopped_at"] = datetime.now(timezone.utc).isoformat()
         job["updated_at"] = datetime.now(timezone.utc).isoformat()
-        self._save_jobs()
+        self._save_jobs(job_id=job_id)
         return job
 
     def resume_job(self, job_id: str) -> Dict[str, Any]:
         job = self.get_job(job_id)
         if not job:
             raise KeyError("Job not found")
-        if job["status"] not in (JobStatus.PAUSED.value, JobStatus.PENDING.value):
+        allowed = (
+            JobStatus.PAUSED.value,
+            JobStatus.PENDING.value,
+            JobStatus.CANCELLED.value,
+            JobStatus.FAILED.value,
+        )
+        if job["status"] not in allowed:
             raise ValueError(f"Cannot resume job in {job['status']} state.")
+        # Ensure there are remaining combinations to resume
+        combos = job.get("combinations")
+        if isinstance(combos, list) and combos:
+            target_end = len(combos)
+        else:
+            kws = job.get("keywords", [])
+            locs = job.get("locations", [])
+            offset = job.get("batch_offset", 0)
+            budget = job.get("effective_budget", len(kws) * len(locs))
+            target_end = min(len(kws) * len(locs), offset + budget)
+        cur_idx = job.get("current_combination_idx", job.get("batch_offset", 0))
+        if job["status"] in (JobStatus.CANCELLED.value, JobStatus.FAILED.value) and cur_idx >= target_end and target_end > 0:
+            raise ValueError("Batch has already processed all combinations; use Restart Fresh to run again.")
         job["status"] = JobStatus.RUNNING.value
+        if not job.get("started_at"):
+            job["started_at"] = datetime.now(timezone.utc).isoformat()
         job["updated_at"] = datetime.now(timezone.utc).isoformat()
-        self._save_jobs()
+        self._save_jobs(job_id=job_id)
         return job
+
+    def restart_job(self, job_id: str) -> Dict[str, Any]:
+        """Reset a batch/job to run fresh from its starting combination."""
+        job = self.get_job(job_id)
+        if not job:
+            raise KeyError("Job not found")
+        if job_id in self._running_jobs and job.get("status") == JobStatus.RUNNING.value:
+            raise ValueError("Stop or pause the running batch before restarting it fresh.")
+        now = datetime.now(timezone.utc).isoformat()
+        reset_offset = 0 if job.get("combinations") else job.get("batch_offset", 0)
+        job["status"] = JobStatus.RUNNING.value
+        job["current_combination_idx"] = reset_offset
+        job["discovered_leads"] = []
+        job["errors"] = []
+        job["completed_at"] = None
+        job["stopped_at"] = None
+        job["started_at"] = now
+        job["updated_at"] = now
+        job["stats"] = {
+            "combinations_searched": 0,
+            "businesses_discovered": 0,
+            "outdated_or_dead_found": 0,
+            "modern_skipped": 0,
+            "emails_extracted": 0,
+        }
+        self._compute_job_summary_fields(job)
+        self._save_jobs(job_id=job_id)
+        return job
+
+    def delete_job(self, job_id: str) -> bool:
+        job = self._jobs.get(job_id)
+        if not job:
+            raise KeyError("Job not found")
+        if job.get("status") == JobStatus.RUNNING.value or job_id in self._running_jobs:
+            raise ValueError("Cannot delete a currently running batch. Stop it first.")
+        self._jobs.pop(job_id, None)
+        self._hydrated_jobs.discard(job_id)
+        self._external_jobs.discard(job_id)
+        sidecar = self._job_data_path(job_id)
+        if sidecar and os.path.exists(sidecar):
+            try:
+                os.remove(sidecar)
+            except Exception as exc:
+                logger.warning("Failed to delete sidecar %s: %s", sidecar, exc)
+        self._save_jobs()
+        return True
 
     # ─── Background Job Runner ────────────────────────────────────────────────
 
@@ -2469,20 +3478,58 @@ class LeadDiscoveryService:
         if not job:
             raise KeyError(f"Job {job_id} not found")
 
-        job["status"] = JobStatus.RUNNING.value
-        job["updated_at"] = datetime.now(timezone.utc).isoformat()
-        self._save_jobs()
+        if job_id in self._running_jobs:
+            return job
+        self._running_jobs.add(job_id)
+        try:
+            return await self._run_discovery_job_inner(
+                job_id=job_id,
+                places_mock=places_mock,
+                email_mock=email_mock,
+                inspect_mock=inspect_mock,
+                max_steps=max_steps,
+            )
+        finally:
+            self._running_jobs.discard(job_id)
 
+    async def _run_discovery_job_inner(
+        self,
+        job_id: str,
+        places_mock: Optional[Any] = None,
+        email_mock: Optional[Any] = None,
+        inspect_mock: Optional[Any] = None,
+        max_steps: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        from app.database import AsyncSessionLocal
+        from app.models import Lead, LeadStatus, ActivityLog
+        from sqlalchemy import select
+
+        job = self.get_job(job_id)
+        if not job:
+            raise KeyError(f"Job {job_id} not found")
+
+        now = datetime.now(timezone.utc).isoformat()
+        job["status"] = JobStatus.RUNNING.value
+        if not job.get("started_at"):
+            job["started_at"] = now
+        job["updated_at"] = now
+        self._save_jobs(job_id=job_id)
+
+        explicit_combos = job.get("combinations")
         keywords = job.get("keywords", [])
         locations = job.get("locations", [])
-        budget = job.get("effective_budget", len(keywords) * len(locations))
-        batch_offset = job.get("batch_offset", 0)
-        idx = job.get("current_combination_idx", batch_offset)
 
-        combos = [(k, l) for k in keywords for l in locations]
-        total_combos = min(len(combos), batch_offset + budget)
+        if isinstance(explicit_combos, list) and explicit_combos:
+            idx = job.get("current_combination_idx", 0)
+            total_combos = len(explicit_combos)
+        else:
+            budget = job.get("effective_budget", len(keywords) * len(locations))
+            batch_offset = job.get("batch_offset", 0)
+            idx = job.get("current_combination_idx", batch_offset)
+            total_combos = min(len(keywords) * len(locations), batch_offset + budget)
 
         steps_run = 0
+        searched_dirty = False
         async with aiohttp.ClientSession() as session:
             while idx < total_combos:
                 if max_steps is not None and steps_run >= max_steps:
@@ -2493,13 +3540,21 @@ class LeadDiscoveryService:
                 if not cur_job or cur_job["status"] in (JobStatus.PAUSED.value, JobStatus.CANCELLED.value):
                     break
 
-                kw, loc = combos[idx]
+                if isinstance(explicit_combos, list) and explicit_combos:
+                    kw, loc = explicit_combos[idx][0], explicit_combos[idx][1]
+                else:
+                    k_i, l_i = divmod(idx, len(locations))
+                    kw, loc = keywords[k_i], locations[l_i]
+
+                leads_before = len(cur_job.get("discovered_leads", []))
                 try:
                     places, places_src, places_method = await self.search_places(
                         session, kw, loc, fetcher_mock=places_mock
                     )
                     cur_job["stats"]["combinations_searched"] += 1
                     cur_job["stats"]["businesses_discovered"] += len(places)
+                    self._searched_combos.add(self._combo_key(kw, loc))
+                    searched_dirty = True
 
                     for p in places:
                         name = p.get("name", "").strip()
@@ -2758,6 +3813,8 @@ class LeadDiscoveryService:
                                 "email": email_addr,
                                 "phone": phone or "",
                                 "website": website or "",
+                                "matched_keyword": sanitize_null_bytes(kw),
+                                "matched_location": sanitize_null_bytes(loc),
                                 "source": lead_source,
                                 "extraction_method": lead_method,
                                 "site_classification": site_class,
@@ -2823,6 +3880,7 @@ class LeadDiscoveryService:
                                                 niche_locked=False,
                                             )
                                             db.add(new_lead)
+                                            await db.flush()
                                             log_entry = ActivityLog(
                                                 event_type="lead_discovered",
                                                 lead_id=new_lead.id,
@@ -2845,13 +3903,13 @@ class LeadDiscoveryService:
                                                 existing_lead.website_domain = web_dom
                                                 existing_lead.website_association_status = website_status
                                             if website_candidates_list:
-                                                existing_wc = existing_lead.website_candidates or []
+                                                existing_wc = list(existing_lead.website_candidates or [])
                                                 for wc in website_candidates_list:
                                                     if not any(c.get("url") == wc.get("url") for c in existing_wc):
                                                         existing_wc.append(wc)
                                                 existing_lead.website_candidates = existing_wc
                                             if email_candidates_list:
-                                                existing_cands = existing_lead.email_candidates or []
+                                                existing_cands = list(existing_lead.email_candidates or [])
                                                 for ec in email_candidates_list:
                                                     if not any(c.get("email") == ec.get("email") for c in existing_cands):
                                                         existing_cands.append(ec)
@@ -2867,14 +3925,18 @@ class LeadDiscoveryService:
                 steps_run += 1
                 cur_job["current_combination_idx"] = idx
                 cur_job["updated_at"] = datetime.now(timezone.utc).isoformat()
-                self._save_jobs()
+                leads_after = len(cur_job.get("discovered_leads", []))
+                # Save on lead discovery, every 3 steps, or on final step to avoid slow I/O
+                if leads_after > leads_before or steps_run % 3 == 0 or idx >= total_combos or (max_steps is not None and steps_run >= max_steps):
+                    self._save_jobs(job_id=job_id, save_searched=searched_dirty)
+                    searched_dirty = False
                 await asyncio.sleep(0.01)
 
             final_job = self.get_job(job_id)
             if final_job and final_job["status"] == JobStatus.RUNNING.value and final_job["current_combination_idx"] >= total_combos:
                 final_job["status"] = JobStatus.COMPLETED.value
                 final_job["completed_at"] = datetime.now(timezone.utc).isoformat()
-                self._save_jobs()
+            self._save_jobs(job_id=job_id, save_searched=searched_dirty)
 
         return self.get_job(job_id) or {}
 

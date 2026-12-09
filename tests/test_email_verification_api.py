@@ -400,18 +400,21 @@ def test_get_bulk_progress(client):
 
 
 def test_reverify_lead_with_unresolved_association_does_not_unquarantine(client):
-    """Test that a valid verification result CANNOT unquarantine a lead with unresolved association."""
+    """Test that hard safety quarantine holds (bounce/complaint/.gov/suppressed) are preserved even if MX is valid."""
     fake_id = uuid.uuid4()
     mock_lead = MagicMock(spec=Lead)
     mock_lead.id = fake_id
-    mock_lead.email = "mismatched@example.com"
+    mock_lead.email = "safety@tn.gov"
+    mock_lead.website = None
+    mock_lead.website_domain = None
     mock_lead.is_quarantined = True
-    mock_lead.quarantine_reason = "Email verification failed: disposable"
-    mock_lead.email_business_association_status = "mismatched_source"
+    mock_lead.is_suppressed = False
+    mock_lead.quarantine_reason = "Government domain exclusion"
+    mock_lead.email_business_association_status = "unverified_association"
 
     mock_res = VerificationResult(
-        email="mismatched@example.com",
-        normalized_email="mismatched@example.com",
+        email="safety@tn.gov",
+        normalized_email="safety@tn.gov",
         status="valid",
         is_sendable=True,
         score=100,
@@ -433,7 +436,6 @@ def test_reverify_lead_with_unresolved_association_does_not_unquarantine(client)
             resp = client.post(f"/email-verify/reverify/{fake_id}")
             assert resp.status_code == 200
             data = resp.json()
-            # Must REMAIN quarantined because association is mismatched_source!
             assert data["is_quarantined"] is True
             assert mock_lead.is_quarantined is True
     finally:

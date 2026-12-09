@@ -40,6 +40,7 @@ from app.services.campaign_schema_service import get_campaign_safe
 from app.services.email_limit_service import (
     check_global_email_capacity,
     claim_global_email_capacity_atomic,
+    release_global_email_capacity,
     get_account_sent_count_today,
     GLOBAL_DAILY_EMAIL_CAP,
 )
@@ -53,17 +54,6 @@ MAX_DELAY_SECONDS = 90     # 90 seconds (max) — random between 60–90s
 
 LOGO_URL = "https://tebsolutions.in/wp-content/uploads/elementor/thumbs/Tattavit-Blue-PNG-r8gipfogfjoxbz71axei1wro8c57p2i5omo93ilce8.png"
 
-# Subject lines: curiosity-gap for website design/redesign, no spam triggers (no "free", no ALL CAPS, <50 chars)
-DEFAULT_SUBJECT_TEMPLATE = (
-    "{"
-    "{domain} — noticed this on mobile|"
-    "first impression of {domain}'s homepage|"
-    "{domain} — modern redesign idea|"
-    "is {domain} losing mobile visitors?|"
-    "a design thought for {domain}|"
-    "spotted this on {domain}"
-    "}"
-)
 # Use subdued production subjects for first-contact plain-text outreach.
 DEFAULT_SUBJECT_TEMPLATE = "{a note about {domain}|an idea for {domain}|website observation: {domain}|regarding {domain}}"
 NO_SITE_SUBJECT_TEMPLATE = (
@@ -1817,6 +1807,9 @@ async def run_campaign(campaign_id: str):
     _RUNNING_CAMPAIGNS.add(campaign_id)
     try:
         await _run_campaign_worker(campaign_id)
+    except Exception as worker_exc:
+        logger.exception(f"Fatal error in campaign worker {campaign_id}: {worker_exc}")
+        raise
     finally:
         _RUNNING_CAMPAIGNS.discard(campaign_id)
         await campaign_lock_coordinator.release_campaign_lock(campaign_id)
@@ -1860,7 +1853,13 @@ async def _run_campaign_worker(campaign_id: str):
 
         for idx, lead_id_str in enumerate(list(pending)):
             # ── Check for pause/stop before every send ─────────────────────
-            await db.refresh(campaign, ['status'])
+            try:
+                await db.refresh(campaign, ['status'])
+            except Exception:
+                campaign = await get_campaign_safe(db, uuid.UUID(campaign_id))
+                if not campaign:
+                    logger.error(f"Campaign {campaign_id} disappeared during worker loop. Stopping.")
+                    return
             if campaign.status != CampaignStatus.sending:
                 if campaign.status == CampaignStatus.paused:
                     # Save remaining work so we can resume later
@@ -1883,7 +1882,12 @@ async def _run_campaign_worker(campaign_id: str):
                     continue
 
                 # ── 7-day skip check ──────────────────────────────────────
-                if lead.last_emailed_at and lead.last_emailed_at > seven_days_ago:
+                last_emailed_aware = (
+                    lead.last_emailed_at.replace(tzinfo=timezone.utc)
+                    if lead.last_emailed_at and lead.last_emailed_at.tzinfo is None
+                    else lead.last_emailed_at
+                )
+                if last_emailed_aware and last_emailed_aware > seven_days_ago:
                     skipped += 1
                     campaign.skipped_count = skipped
                     log_entry = CampaignEmailLog(
@@ -1895,6 +1899,7 @@ async def _run_campaign_worker(campaign_id: str):
                         message=f"Skipped — emailed {lead.last_emailed_at.strftime('%d %b %Y')} (within 7 days)",
                     )
                     db.add(log_entry)
+                    campaign.pending_lead_ids = pending[idx + 1:]
                     await db.commit()
                     logger.info(f"Skipped {lead.email} — emailed within 7 days")
                     continue
@@ -1959,8 +1964,10 @@ async def _run_campaign_worker(campaign_id: str):
                 # Check 2: Suppression, hard-bounce, or opt-out state
                 from app.services.suppression_service import is_suppressed as check_is_suppressed
                 is_global_suppressed = await check_is_suppressed(lead.email, db)
-                is_lead_suppressed = getattr(lead, "is_suppressed", False) is True
-                reply_raw = getattr(lead, "reply_type", None)
+                is_lead_suppressed = getattr(lead, "is_suppressed", False) is True
+
+                reply_raw = getattr(lead, "reply_type", None)
+
                 reply_type = None if hasattr(reply_raw, "_mock_name") else reply_raw
                 if is_global_suppressed or is_lead_suppressed or reply_type in ("stop", "bounce"):
                     skipped += 1
@@ -2218,7 +2225,10 @@ async def _run_campaign_worker(campaign_id: str):
                     return
 
                 # 3. Concurrency-safe atomic capacity claim before dispatching
-                granted, current_sent_atomic, _ = await claim_global_email_capacity_atomic(db, 1)
+                quota_reserved = False
+                granted, current_sent_atomic, _ = await claim_global_email_capacity_atomic(
+                    db, 1, reserve_in_flight=True
+                )
                 if not granted:
                     logger.info(
                         "[outreach_engine] Global daily cap claimed concurrently (sent today: %d). Pausing campaign.",
@@ -2236,6 +2246,7 @@ async def _run_campaign_worker(campaign_id: str):
                     ))
                     await db.commit()
                     return
+                quota_reserved = True
 
                 # Authoritative template rendering: campaign.template is the source of truth!
                 template_to_use = campaign.template
@@ -2276,6 +2287,9 @@ async def _run_campaign_worker(campaign_id: str):
                     db.add(log_entry)
                     campaign.pending_lead_ids = pending[idx + 1:]
                     await db.commit()
+                    if quota_reserved:
+                        await release_global_email_capacity(1)
+                        quota_reserved = False
                     logger.warning(f"Skipped {lead.email} — Template rendering failed: {render_err}")
                     continue
 
@@ -2312,6 +2326,9 @@ async def _run_campaign_worker(campaign_id: str):
                         db.add(log_entry)
                         campaign.pending_lead_ids = pending[idx + 1:]
                         await db.commit()
+                        if quota_reserved:
+                            await release_global_email_capacity(1)
+                            quota_reserved = False
                         logger.warning("Skipped %s — audit evidence freshness check failed", lead.email)
                         continue
 
@@ -2374,6 +2391,9 @@ async def _run_campaign_worker(campaign_id: str):
                         campaign.pending_lead_ids = []
 
                     await db.commit()
+                    if quota_reserved:
+                        await release_global_email_capacity(1)
+                        quota_reserved = False
                     logger.info(f"Email sent → {lead.email}")
 
                     # ── Humanised delay — set countdown timer ─────────────
@@ -2433,11 +2453,20 @@ async def _run_campaign_worker(campaign_id: str):
                         campaign.next_email_at = None
                         campaign.pending_lead_ids = pending[idx + 1:]
                         await db.commit()
+                        if quota_reserved:
+                            await release_global_email_capacity(1)
+                            quota_reserved = False
                         return
 
                     await db.commit()
+                    if quota_reserved:
+                        await release_global_email_capacity(1)
+                        quota_reserved = False
 
             except Exception as e:
+                if locals().get("quota_reserved"):
+                    await release_global_email_capacity(1)
+                    quota_reserved = False
                 logger.exception(f"Error processing lead {lead_id_str}: {e}")
                 failed += 1
                 campaign.failed_count = failed

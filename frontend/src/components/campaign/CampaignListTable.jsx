@@ -22,13 +22,22 @@ function useCountdown(nextEmailAt) {
       return
     }
     const target = new Date(nextEmailAt).getTime()
+    let id = null
     const tick = () => {
       const diff = Math.max(0, target - Date.now())
       setRemaining(diff)
+      if (diff === 0 && id) {
+        clearInterval(id)
+        id = null
+      }
     }
     tick()
-    const id = setInterval(tick, 1000)
-    return () => clearInterval(id)
+    if (target > Date.now()) {
+      id = setInterval(tick, 1000)
+    }
+    return () => {
+      if (id) clearInterval(id)
+    }
   }, [nextEmailAt])
   return remaining
 }

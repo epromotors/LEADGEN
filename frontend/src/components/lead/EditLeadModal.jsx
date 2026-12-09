@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { Pencil, X, Sparkles, Check, AlertTriangle } from 'lucide-react'
 import toast from 'react-hot-toast'
-import { updateLead, getAudit } from '../../api/client'
+import { updateLead, getAudit, getLeadNiches } from '../../api/client'
 
 export default function EditLeadModal({ lead, onSaved, onClose }) {
   const [form, setForm] = useState({
@@ -9,10 +9,18 @@ export default function EditLeadModal({ lead, onSaved, onClose }) {
     email: lead.email || '',
     phone: lead.phone || '',
     website: lead.website || '',
+    niche_id: lead.niche_id ? String(lead.niche_id) : '',
   })
+  const [niches, setNiches] = useState([])
   const [saving, setSaving] = useState(false)
   const [suggestedName, setSuggestedName] = useState(null)
   const [loadingSuggestion, setLoadingSuggestion] = useState(false)
+
+  useEffect(() => {
+    getLeadNiches()
+      .then(res => setNiches(Array.isArray(res.data) ? res.data : []))
+      .catch(() => {})
+  }, [])
 
   // Fetch audit data to check for AI suggested business name
   useEffect(() => {
@@ -50,12 +58,19 @@ export default function EditLeadModal({ lead, onSaved, onClose }) {
 
     setSaving(true)
     try {
-      await updateLead(lead.id, {
+      const payload = {
         business_name: form.business_name.trim(),
         email: form.email.trim(),
         phone: form.phone.trim() || null,
         website: form.website.trim(),
-      })
+      }
+      const nextNicheId = form.niche_id ? Number(form.niche_id) : 0
+      const prevNicheId = lead.niche_id ? Number(lead.niche_id) : 0
+      if (nextNicheId !== prevNicheId) {
+        payload.niche_id = nextNicheId
+        payload.niche_locked = nextNicheId > 0
+      }
+      await updateLead(lead.id, payload)
       toast.success('Lead updated successfully')
       onSaved()
       onClose()
@@ -204,6 +219,24 @@ export default function EditLeadModal({ lead, onSaved, onClose }) {
                 placeholder="https://company.com"
               />
             </div>
+          </div>
+
+          <div>
+            <label className="block text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-1.5">
+              Lead Category / Niche
+            </label>
+            <select
+              className="input text-xs"
+              value={form.niche_id}
+              onChange={e => setForm(f => ({ ...f, niche_id: e.target.value }))}
+            >
+              <option value="">Unclassified (Auto-detect)</option>
+              {niches.map(n => (
+                <option key={n.id} value={String(n.id)}>
+                  {n.name}
+                </option>
+              ))}
+            </select>
           </div>
 
           <div className="pt-3 flex gap-2 justify-end border-t border-slate-800">

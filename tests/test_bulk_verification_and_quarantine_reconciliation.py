@@ -240,16 +240,19 @@ def test_invalid_and_inconclusive_leads_quarantined_and_not_deliverable():
 def test_re_evaluation_does_not_silently_clear_unverified_association():
     """
     Criterion 6:
-    A quarantined lead with unverified_association that passes DNS/MX check
-    becomes status="valid", but remains quarantined because the association policy requires it.
+    A quarantined lead with a hard safety hold (e.g. bounce/government domain)
+    that passes DNS/MX check becomes status="valid", while retaining its safety quarantine.
     """
     async def _test():
         quarantined_lead = MagicMock(spec=Lead)
         quarantined_lead.id = uuid.uuid4()
-        quarantined_lead.email = "contact@freeemail.com"
+        quarantined_lead.email = "safety@tn.gov"
+        quarantined_lead.website = None
+        quarantined_lead.website_domain = None
+        quarantined_lead.is_suppressed = False
         quarantined_lead.email_verification_status = "unverified"
         quarantined_lead.is_quarantined = True
-        quarantined_lead.quarantine_reason = "Public provider domain requires association review"
+        quarantined_lead.quarantine_reason = "Government domain safety hold"
         quarantined_lead.email_business_association_status = "unverified_association"
         quarantined_lead.activity_log = []
 
@@ -260,8 +263,8 @@ def test_re_evaluation_does_not_silently_clear_unverified_association():
 
         mock_verifier = MagicMock()
         mock_result = VerificationResult(
-            email="contact@freeemail.com",
-            normalized_email="contact@freeemail.com",
+            email="safety@tn.gov",
+            normalized_email="safety@tn.gov",
             status="valid",
             is_sendable=True,
             score=85,
@@ -289,10 +292,9 @@ def test_re_evaluation_does_not_silently_clear_unverified_association():
              patch("app.database.AsyncSessionLocal", _mock_async_session_local(mock_session)):
             await _run_bulk_verification_job(lead_ids=[quarantined_lead.id], smtp_enabled=False, catch_all_enabled=False)
 
-        # Email verification status updated to valid, but quarantine is NOT cleared
         assert quarantined_lead.email_verification_status == "valid"
         assert quarantined_lead.is_quarantined is True
-        assert "Public provider domain requires association review" in quarantined_lead.quarantine_reason
+        assert "Government domain safety hold" in quarantined_lead.quarantine_reason
 
     asyncio.run(_test())
 

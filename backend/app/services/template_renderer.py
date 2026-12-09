@@ -479,7 +479,7 @@ class TemplateRenderer:
         is_niche_campaign = c_type in ("niche_outreach", "niche_campaign")
 
         uses_canonical_audit_content = (
-            (AuditEmailService.is_audit_dependent(c_type) or bool(audit and getattr(audit, "audit_results", None)))
+            AuditEmailService.is_audit_dependent(c_type)
             and is_default_template
             and c_type != "no_website_design"
         )
@@ -584,13 +584,19 @@ class TemplateRenderer:
             sender_account=sender_account,
         )
 
+        render_variables = dict(variables)
+        if not render_variables.get("domain") and c_type in ("generic_first_contact", "public_provider_demo"):
+            # Avoid broken empty "{domain}" phrasing ("Website observation: " / "for ,") when lead has no website
+            render_variables["domain"] = render_variables.get("business_name") or "your business"
+
         # 1. Subject rendering: spintax first, then variable substitution
-        subject_raw = process_template(subject_template or "{business_name} - update", variables)
-        subject = cls._substitute_variables(subject_raw, variables, is_html=False)
+        subject_raw = process_template(subject_template or "{business_name} - update", render_variables)
+        subject = cls._substitute_variables(subject_raw, render_variables, is_html=False)
 
         # 2. Body rendering: spintax first, then variable substitution
-        body_raw = process_template(template, variables)
-        plain_body = cls._substitute_variables(body_raw, variables, is_html=False)
+        body_raw = process_template(template, render_variables)
+        plain_body = cls._substitute_variables(body_raw, render_variables, is_html=False)
+        plain_body = re.sub(r"\n{3,}", "\n\n", plain_body)
 
         # 3. Check for unresolved placeholders
         unresolved_in_subject = cls._find_unresolved_placeholders(subject)
@@ -608,10 +614,10 @@ class TemplateRenderer:
         # 4. Generate HTML version
         if "<html" in template.lower() or "<div" in template.lower() or "<p" in template.lower():
             # Template is already HTML formatted
-            html_body = cls._substitute_variables(body_raw, variables, is_html=True)
+            html_body = cls._substitute_variables(body_raw, render_variables, is_html=True)
         else:
             # Wrap plain body in clean email-safe HTML container
-            html_body = cls._wrap_plain_as_html(plain_body, variables)
+            html_body = cls._wrap_plain_as_html(plain_body, render_variables)
 
         return {
             "subject": subject.strip(),

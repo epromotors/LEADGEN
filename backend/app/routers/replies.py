@@ -43,10 +43,31 @@ async def _run_process_replies() -> None:
 async def check_replies(background_tasks: BackgroundTasks):
     """
     Triggers a background IMAP fetch of unseen emails from INBOX + Spam.
-    Returns immediately; check activity log for results.
+    Returns immediately with current sync status; poll GET /replies/sync-status for progress.
     """
+    from app.engines.reply_engine import get_sync_status, mark_sync_queued
+    cur = get_sync_status()
+    if cur.get("running"):
+        return {
+            "triggered": False,
+            "already_running": True,
+            "message": "Inbox sync is already running in the background.",
+            "status": cur,
+        }
+    mark_sync_queued()
     background_tasks.add_task(_run_process_replies)
-    return {"triggered": True, "message": "Inbox sync started. Check back in a few seconds."}
+    return {
+        "triggered": True,
+        "already_running": False,
+        "message": "Inbox sync started in the background.",
+        "status": get_sync_status(),
+    }
+
+
+@router.get("/sync-status", summary="Get live IMAP reply sync progress")
+async def reply_sync_status():
+    from app.engines.reply_engine import get_sync_status
+    return get_sync_status()
 
 
 @router.post("/check-now", summary="Sync inbox synchronously — returns stats")
@@ -427,30 +448,61 @@ async def ai_classifier_status(db: AsyncSession = Depends(get_db)):
     Returns current AI mode, Ollama connectivity, model availability,
     and pending needs-review count. Used by the frontend status panel.
     """
+    import asyncio
+    import json as _json
     import urllib.request
-    import urllib.error
     from app.config import settings
+    from app.engines.ai_reply_classifier import _get_groq_keys
 
     mode = getattr(settings, "REPLY_AI_MODE", "off")
-    ollama_url = getattr(settings, "OLLAMA_URL", "http://localhost:11434")
+    provider_pref = getattr(settings, "REPLY_LLM_PROVIDER", "auto").lower()
+    groq_keys = _get_groq_keys()
+    groq_configured = bool(groq_keys)
+    groq_model = getattr(settings, "GROQ_MODEL", "llama-3.3-70b-versatile")
+    gemini_configured = bool(getattr(settings, "GEMINI_API_KEY", "").strip())
+    gemini_model = getattr(settings, "GEMINI_MODEL", "gemini-2.5-flash-lite")
+
+    ollama_url = getattr(settings, "OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
+    if "://localhost:" in ollama_url or ollama_url.endswith("://localhost"):
+        ollama_url = ollama_url.replace("://localhost", "://127.0.0.1", 1)
     fast_model = getattr(settings, "REPLY_LLM_FAST_MODEL", "qwen2.5:3b")
     strong_model = getattr(settings, "REPLY_LLM_STRONG_MODEL", "") or None
 
-    # Check Ollama connectivity
+    # Check Ollama connectivity off the event loop (only needed as fallback or when provider=ollama)
+    def _probe_ollama():
+        req = urllib.request.urlopen(f"{ollama_url}/api/tags", timeout=1.5)
+        data = _json.loads(req.read())
+        return [m["name"] for m in data.get("models", [])]
+
     ollama_ok = False
     models_available: list[str] = []
     ollama_error: str | None = None
-    try:
-        req = urllib.request.urlopen(f"{ollama_url}/api/tags", timeout=3)
-        import json as _json
-        data = _json.loads(req.read())
-        models_available = [m["name"] for m in data.get("models", [])]
-        ollama_ok = True
-    except Exception as e:
-        ollama_error = str(e)[:120]
+    if provider_pref in ("auto", "ollama"):
+        try:
+            models_available = await asyncio.to_thread(_probe_ollama)
+            ollama_ok = True
+        except Exception as e:
+            ollama_error = str(e)[:120]
 
-    fast_model_ready = any(fast_model in m for m in models_available) if ollama_ok else False
+    ollama_ready = any(fast_model in m for m in models_available) if ollama_ok else False
     strong_model_ready = any(strong_model in m for m in models_available) if (ollama_ok and strong_model) else None
+
+    cloud_ready = (
+        (provider_pref in ("auto", "groq") and groq_configured)
+        or (provider_pref in ("auto", "gemini") and gemini_configured)
+    )
+    active_provider = (
+        "groq" if (provider_pref in ("auto", "groq") and groq_configured)
+        else "gemini" if (provider_pref in ("auto", "gemini") and gemini_configured)
+        else "ollama" if (provider_pref in ("auto", "ollama") and ollama_ready)
+        else "fallback"
+    )
+    active_model_label = (
+        f"{groq_model} (Groq Cloud)" if active_provider == "groq"
+        else f"{gemini_model} (Gemini Cloud)" if active_provider == "gemini"
+        else fast_model
+    )
+    fast_model_ready = cloud_ready or ollama_ready
 
     # Needs-review count
     needs_review_count = (
@@ -461,10 +513,17 @@ async def ai_classifier_status(db: AsyncSession = Depends(get_db)):
 
     return {
         "mode": mode,
+        "provider_pref": provider_pref,
+        "active_provider": active_provider,
+        "cloud_ready": cloud_ready,
+        "cloud_providers": {
+            "groq": {"configured": groq_configured, "model": groq_model, "key_slots": len(groq_keys)},
+            "gemini": {"configured": gemini_configured, "model": gemini_model},
+        },
         "ollama_reachable": ollama_ok,
         "ollama_url": ollama_url,
-        "ollama_error": ollama_error,
-        "fast_model": fast_model,
+        "ollama_error": None if cloud_ready else ollama_error,
+        "fast_model": active_model_label,
         "fast_model_ready": fast_model_ready,
         "strong_model": strong_model,
         "strong_model_ready": strong_model_ready,

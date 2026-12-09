@@ -88,8 +88,15 @@ def _registry_index(registry: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {factor["id"]: factor for factor in registry.get("factors", [])}
 
 
+_VALIDATED_REGISTRY_CACHE: dict[str, dict[str, Any]] | None = None
+
+
 def validate_factor_registry(registry: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
-    """Validate the JSON registry before production execution uses it."""
+    """Validate the JSON registry before production execution uses it (cached for default registry)."""
+    global _VALIDATED_REGISTRY_CACHE
+    if registry is None and _VALIDATED_REGISTRY_CACHE is not None:
+        return _VALIDATED_REGISTRY_CACHE
+    use_cache = registry is None
     registry = registry or load_factor_registry()
     defaults = registry.get("record_defaults", {})
     factors = registry.get("factors", [])
@@ -141,6 +148,8 @@ def validate_factor_registry(registry: dict[str, Any] | None = None) -> dict[str
         errors.append(f"expected 62 factors, found {len(index)}")
     if errors:
         raise FactorRegistryError("; ".join(errors))
+    if use_cache:
+        _VALIDATED_REGISTRY_CACHE = index
     return index
 
 

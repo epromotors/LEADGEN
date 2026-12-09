@@ -123,3 +123,78 @@ def test_cfg_prefers_env_and_has_safe_defaults(monkeypatch):
     monkeypatch.delenv("REPLY_LLM_STRONG_MODEL", raising=False)
     assert m._cfg("REPLY_LLM_STRONG_MODEL", "") == ""
 
+
+def test_cloud_llm_groq_and_gemini_fallback(monkeypatch):
+    # Restore real llm_classify inside this test (autouse no_llm patches it)
+    import importlib
+    importlib.reload(m)
+
+    monkeypatch.setenv("REPLY_LLM_PROVIDER", "auto")
+    monkeypatch.setenv("GROQ_API_KEY_1", "gsk_test_key_1")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza_test_key")
+
+    # 1. Groq succeeds first
+    monkeypatch.setattr(
+        m,
+        "_call_groq",
+        lambda payload: {
+            "category": "hot_interest",
+            "confidence": 0.94,
+            "intent_score": 88,
+            "reasoning": "asked for pricing",
+            "tier_tag": None,
+            "return_date": None,
+            "referral_email": None,
+        },
+    )
+    res_groq = m.llm_classify("Yes please share pricing", "Re: Website", {"subject": "Website"})
+    assert res_groq is not None
+    assert res_groq.category == m.ReplyCategory.HOT
+    assert res_groq.source == "llm_groq"
+
+    # 2. Groq fails -> falls back to Gemini
+    def _fail_groq(_payload):
+        raise RuntimeError("Groq 429 rate limited")
+
+    monkeypatch.setattr(m, "_call_groq", _fail_groq)
+    monkeypatch.setattr(
+        m,
+        "_call_gemini",
+        lambda payload: {
+            "category": "question",
+            "confidence": 0.89,
+            "intent_score": 65,
+            "reasoning": "asks about timeline",
+            "tier_tag": None,
+            "return_date": None,
+            "referral_email": None,
+        },
+    )
+    res_gem = m.llm_classify("How long does a redesign take?", "Re: Website", {"subject": "Website"})
+    assert res_gem is not None
+    assert res_gem.category == m.ReplyCategory.QUESTION
+    assert res_gem.source == "llm_gemini"
+
+    # 3. Both cloud APIs fail -> falls back to Ollama
+    def _fail_gemini(_payload):
+        raise RuntimeError("Gemini quota exhausted")
+
+    monkeypatch.setattr(m, "_call_gemini", _fail_gemini)
+    monkeypatch.setattr(
+        m,
+        "_call_llm",
+        lambda model, payload: {
+            "category": "not_interested",
+            "confidence": 0.91,
+            "intent_score": 0,
+            "reasoning": "declined politely",
+            "tier_tag": None,
+            "return_date": None,
+            "referral_email": None,
+        },
+    )
+    res_oll = m.llm_classify("No thanks", "Re: Website", {"subject": "Website"})
+    assert res_oll is not None
+    assert res_oll.category == m.ReplyCategory.NOT_INTERESTED
+    assert res_oll.source == "llm_fast"
+

@@ -20,9 +20,14 @@ import {
   resumeBatchAudit,
   stopBatchAudit,
   getAuditStats,
+  getLeadNiches,
+  reclassifyLeadNiches,
   getLeadQualityReviewQueue,
   retryLeadQualityDiscovery,
   keepLeadUnderReview,
+  bulkCheckEmails,
+  bulkPromoteLeads,
+  promoteLeadToSendable,
 } from '../api/client'
 import BulkImportDiscovery from '../components/BulkImportDiscovery'
 import EditLeadModal from '../components/lead/EditLeadModal'
@@ -48,9 +53,12 @@ export default function Leads() {
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState(null)
 
-  // Status and search filters (synchronized with URL query params)
+  // Status, category, and search filters (synchronized with URL query params)
   const initialStatus = searchParams.get('status') || ''
   const [filter, setFilter] = useState(initialStatus)
+  const [nicheFilter, setNicheFilter] = useState(searchParams.get('niche_id') || '')
+  const [niches, setNiches] = useState([])
+  const [reclassifying, setReclassifying] = useState(false)
   const [search, setSearch] = useState(searchParams.get('q') || '')
   const [searchInput, setSearchInput] = useState(searchParams.get('q') || '')
   const [page, setPage] = useState(1)
@@ -73,6 +81,16 @@ export default function Leads() {
   const searchDebounce = useRef(null)
   const pollRef = useRef(null)
   const singlePollRef = useRef(null)
+  const batchPollInFlightRef = useRef(false)
+  const singlePollInFlightRef = useRef(false)
+  const pendingAuditIdsRef = useRef(pendingAuditIds)
+  pendingAuditIdsRef.current = pendingAuditIds
+
+  useEffect(() => {
+    return () => {
+      if (searchDebounce.current) clearTimeout(searchDebounce.current)
+    }
+  }, [])
 
   const [qualityReviewOpen, setQualityReviewOpen] = useState(false)
   const [qualityReviewLoading, setQualityReviewLoading] = useState(false)
@@ -163,11 +181,22 @@ export default function Leads() {
   // Sync state if query param changes externally
   useEffect(() => {
     const qStatus = searchParams.get('status') || ''
+    const qNiche = searchParams.get('niche_id') || ''
     if (qStatus !== filter) {
       setFilter(qStatus)
       setPage(1)
     }
+    if (qNiche !== nicheFilter) {
+      setNicheFilter(qNiche)
+      setPage(1)
+    }
   }, [searchParams])
+
+  useEffect(() => {
+    getLeadNiches()
+      .then(res => setNiches(Array.isArray(res.data) ? res.data : []))
+      .catch(() => { })
+  }, [])
 
   const fetchLeads = useCallback(async (silent = false) => {
     if (!silent) setLoading(true)
@@ -179,6 +208,7 @@ export default function Leads() {
         page_size: pageSize,
         status: filter,
         q: search,
+        niche_id: nicheFilter,
       })
       setLeads(res.data.items || [])
       setTotal(res.data.total ?? 0)
@@ -190,7 +220,7 @@ export default function Leads() {
     } finally {
       if (!silent) setLoading(false)
     }
-  }, [page, filter, search])
+  }, [page, filter, search, nicheFilter])
 
   // Fetch leads on filter/page/search change
   useEffect(() => {
@@ -219,7 +249,7 @@ export default function Leads() {
           setAuditProgress(null)
         }
       })
-      .catch(() => {})
+      .catch(() => { })
   }, [])
 
   // ── Debounced search input ──────────────────────────────────────────────
@@ -254,15 +284,45 @@ export default function Leads() {
     setSearchParams(nextParams, { replace: true })
   }
 
+  function handleNicheFilterChange(newNicheId) {
+    setNicheFilter(newNicheId)
+    setPage(1)
+    const nextParams = new URLSearchParams(searchParams)
+    if (newNicheId) nextParams.set('niche_id', newNicheId)
+    else nextParams.delete('niche_id')
+    setSearchParams(nextParams, { replace: true })
+  }
+
+  async function handleReclassifyNiches() {
+    if (reclassifying) return
+    setReclassifying(true)
+    const t = toast.loading('Classifying unclassified lead categories…')
+    try {
+      const res = await reclassifyLeadNiches()
+      const updated = res.data?.updated ?? 0
+      const scanned = res.data?.scanned ?? 0
+      toast.success(`Classified ${updated} of ${scanned} unclassified lead(s).`, { id: t })
+      fetchLeads()
+    } catch (err) {
+      toast.error(err.response?.data?.detail || 'Failed to classify lead categories', { id: t })
+    } finally {
+      setReclassifying(false)
+    }
+  }
+
   // ── Stats-based Audit All polling (immune to batch gaps) ────────────────
+  const isBatchActive = Boolean(auditProgress || dbStats?.batch_running || dbStats?.resume_available)
   useEffect(() => {
-    const isBatchActive = Boolean(auditProgress || dbStats?.batch_running || dbStats?.resume_available)
     if (!isBatchActive) {
       if (pollRef.current) clearInterval(pollRef.current)
+      pollRef.current = null
       return
     }
 
     pollRef.current = setInterval(async () => {
+      if (typeof document !== 'undefined' && document.hidden) return
+      if (batchPollInFlightRef.current) return
+      batchPollInFlightRef.current = true
       try {
         const s = await getAuditStats()
         const stats = s.data
@@ -300,7 +360,8 @@ export default function Leads() {
           const isFinished = (!batchRunning && !batchPaused && !resumeAvailable) || (bp.total > 0 && bp.completed >= bp.total && !batchPaused && !resumeAvailable)
 
           if (isFinished) {
-            clearInterval(pollRef.current)
+            if (pollRef.current) clearInterval(pollRef.current)
+            pollRef.current = null
             const count = bp.total || prev?.triggered || Math.max(0, doneNow - (prev?.done_baseline ?? 0))
             if (prev) {
               setTimeout(() => {
@@ -313,29 +374,41 @@ export default function Leads() {
         })
       } catch {
         // Ignore transient poll network errors
+      } finally {
+        batchPollInFlightRef.current = false
       }
     }, 4000)
 
-    return () => clearInterval(pollRef.current)
-  }, [auditProgress, dbStats?.batch_running, dbStats?.resume_available, fetchLeads])
+    return () => {
+      if (pollRef.current) clearInterval(pollRef.current)
+      pollRef.current = null
+    }
+  }, [isBatchActive, fetchLeads])
 
   // ── ID-based single/bulk audit polling ──────────────────────────────────
+  const hasPendingSingleAudits = pendingAuditIds.size > 0
   useEffect(() => {
-    if (pendingAuditIds.size === 0) {
+    if (!hasPendingSingleAudits) {
       if (singlePollRef.current) clearInterval(singlePollRef.current)
+      singlePollRef.current = null
       return
     }
 
     singlePollRef.current = setInterval(async () => {
+      if (typeof document !== 'undefined' && document.hidden) return
+      if (singlePollInFlightRef.current) return
+      singlePollInFlightRef.current = true
       try {
+        const currentPending = pendingAuditIdsRef.current
         const res = await getLeads({ page: 1, page_size: 200, status: 'auditing' })
         const auditingIds = new Set((res.data.items || []).map(l => l.id))
-        const stillGoing = new Set([...pendingAuditIds].filter(id => auditingIds.has(id)))
+        const stillGoing = new Set([...currentPending].filter(id => auditingIds.has(id)))
         fetchLeads(true)
 
         if (stillGoing.size === 0) {
-          clearInterval(singlePollRef.current)
-          const doneCount = pendingAuditIds.size
+          if (singlePollRef.current) clearInterval(singlePollRef.current)
+          singlePollRef.current = null
+          const doneCount = currentPending.size
           setPendingAuditIds(new Set())
           setAuditDoneModal({ visible: true, count: doneCount })
         } else {
@@ -343,11 +416,16 @@ export default function Leads() {
         }
       } catch {
         // Ignore transient errors
+      } finally {
+        singlePollInFlightRef.current = false
       }
     }, 10000)
 
-    return () => clearInterval(singlePollRef.current)
-  }, [pendingAuditIds, fetchLeads])
+    return () => {
+      if (singlePollRef.current) clearInterval(singlePollRef.current)
+      singlePollRef.current = null
+    }
+  }, [hasPendingSingleAudits, fetchLeads])
 
   function handleAuditDoneOk() {
     setAuditDoneModal({ visible: false, count: 0 })
@@ -446,6 +524,56 @@ export default function Leads() {
     }
   }
 
+  async function handleBulkVerifyEmails() {
+    const ids = Array.from(selected)
+    if (!ids.length) return
+    const t = toast.loading(`Verifying ${ids.length} selected email(s)…`)
+    try {
+      const res = await bulkCheckEmails({ lead_ids: ids })
+      const { valid_count = 0, failed_count = 0 } = res.data || {}
+      toast.success(`Verified ${ids.length}: ${valid_count} deliverable, ${failed_count} failed MX/syntax.`, { id: t })
+      setSelected(new Set())
+      fetchLeads({ silent: true })
+    } catch (err) {
+      toast.error(err.response?.data?.detail || 'Bulk email verification failed', { id: t })
+    }
+  }
+
+  async function handleBulkApproveReady() {
+    const ids = Array.from(selected)
+    if (!ids.length) return
+    const t = toast.loading(`Verifying & approving ${ids.length} selected lead(s) as Ready to Send…`)
+    try {
+      const res = await bulkPromoteLeads({
+        lead_ids: ids,
+        reason: 'Operator verified & approved as ready to send from Leads page',
+      })
+      const { promoted_count = 0, failed_count = 0 } = res.data || {}
+      toast.success(`Approved ${promoted_count} lead(s) to Ready to Send${failed_count ? ` (${failed_count} failed/held)` : ''}.`, { id: t })
+      setSelected(new Set())
+      fetchLeads({ silent: true })
+    } catch (err) {
+      toast.error(err.response?.data?.detail || 'Bulk approval failed', { id: t })
+    }
+  }
+
+  async function handleVerifyAndReadyLead(lead) {
+    const t = toast.loading(`Verifying & approving ${lead.email || lead.business_name}…`)
+    try {
+      const res = await promoteLeadToSendable(lead.id, {
+        reason: 'Operator verified & marked ready to send from Leads workspace',
+      })
+      if (res.data?.outcome === 'promoted') {
+        toast.success(`${lead.email} verified and ready for campaigns!`, { id: t })
+      } else {
+        toast.error(res.data?.reason || 'Verification failed', { id: t })
+      }
+      fetchLeads({ silent: true })
+    } catch (err) {
+      toast.error(err.response?.data?.detail || 'Failed to verify & approve lead', { id: t })
+    }
+  }
+
   async function handleAudit(id) {
     const t = toast.loading('Initiating audit crawler…')
     try {
@@ -475,7 +603,9 @@ export default function Leads() {
         return
       }
     } catch {
-      // Show modal even if stats check had an issue
+      // Do not open the modal with a stale cached count when the refresh fails.
+      toast.error('Could not refresh audit counts. Please try again before starting a batch.')
+      return
     }
     setAuditModeModal(true)
   }
@@ -667,11 +797,10 @@ export default function Leads() {
 
             return (
               <div
-                className={`p-2 px-3.5 rounded-xl border text-xs min-w-[280px] sm:min-w-[340px] shadow-lg transition-all duration-300 ${
-                  isPaused
+                className={`p-2 px-3.5 rounded-xl border text-xs min-w-[280px] sm:min-w-[340px] shadow-lg transition-all duration-300 ${isPaused
                     ? 'bg-amber-950/40 border-amber-600/50 text-amber-200 shadow-amber-950/30'
                     : 'bg-slate-900/90 border-blue-600/50 text-blue-200 shadow-blue-950/30'
-                }`}
+                  }`}
               >
                 <div className="flex justify-between items-center mb-1.5 gap-2">
                   <div className="flex items-center gap-1.5 font-bold">
@@ -729,11 +858,10 @@ export default function Leads() {
                 {/* Progress bar */}
                 <div className="h-1.5 bg-slate-950 rounded-full overflow-hidden border border-slate-800/80">
                   <div
-                    className={`h-full rounded-full transition-all duration-700 ${
-                      isPaused
+                    className={`h-full rounded-full transition-all duration-700 ${isPaused
                         ? 'bg-gradient-to-r from-amber-500 to-amber-400'
                         : 'bg-gradient-to-r from-blue-500 via-indigo-400 to-cyan-400 animate-pulse'
-                    }`}
+                      }`}
                     style={{ width: `${pct}%` }}
                   />
                 </div>
@@ -759,21 +887,20 @@ export default function Leads() {
           <button
             onClick={handleAuditAll}
             disabled={!!dbStats?.batch_running || !!dbStats?.resume_available}
-            className={`text-xs py-2 px-3.5 font-bold flex items-center gap-1.5 shadow-lg transition-all rounded-lg ${
-              (dbStats?.batch_running || dbStats?.resume_available)
+            className={`text-xs py-2 px-3.5 font-bold flex items-center gap-1.5 shadow-lg transition-all rounded-lg ${(dbStats?.batch_running || dbStats?.resume_available)
                 ? dbStats?.batch_paused
                   ? 'bg-amber-950/40 text-amber-300 border border-amber-700/50 cursor-not-allowed opacity-90'
                   : 'bg-slate-800/60 text-slate-400 border border-slate-700/50 cursor-not-allowed opacity-75'
                 : 'btn-primary shadow-blue-900/30'
-            }`}
+              }`}
             title={
               dbStats?.resume_available
                 ? 'Interrupted batch — click Resume in progress bar to continue or Stop to discard it'
                 : dbStats?.batch_running
-                ? dbStats?.batch_paused
-                  ? 'Batch is paused — click Resume in progress bar to continue'
-                  : 'Batch crawler is actively auditing leads…'
-                : 'Start batch audit with scope and fixed lead limits'
+                  ? dbStats?.batch_paused
+                    ? 'Batch is paused — click Resume in progress bar to continue'
+                    : 'Batch crawler is actively auditing leads…'
+                  : 'Start batch audit with scope and fixed lead limits'
             }
           >
             <PlayCircle size={14} />
@@ -781,10 +908,10 @@ export default function Leads() {
               {dbStats?.resume_available
                 ? 'Batch Interrupted'
                 : dbStats?.batch_running
-                ? dbStats?.batch_paused
-                  ? 'Batch Paused'
-                  : 'Batch Active'
-                : 'Audit All'}
+                  ? dbStats?.batch_paused
+                    ? 'Batch Paused'
+                    : 'Batch Active'
+                  : 'Audit All'}
             </span>
           </button>
 
@@ -795,6 +922,16 @@ export default function Leads() {
           >
             <ShieldAlert size={14} />
             <span>Review quality</span>
+          </button>
+
+          <button
+            onClick={handleReclassifyNiches}
+            disabled={reclassifying}
+            className="btn-secondary text-xs py-2 px-3 font-semibold flex items-center gap-1.5 disabled:opacity-50"
+            title="Auto-classify unclassified lead categories"
+          >
+            <Sparkles size={14} className={reclassifying ? 'animate-spin' : ''} />
+            <span>{reclassifying ? 'Classifying…' : 'Classify Categories'}</span>
           </button>
 
         </div>
@@ -825,11 +962,10 @@ export default function Leads() {
       {/* ── CSV Dropzone ── */}
       <div
         {...getRootProps()}
-        className={`card-elevated p-6 text-center cursor-pointer border-2 border-dashed transition-all duration-200 ${
-          isDragActive
+        className={`card-elevated p-6 text-center cursor-pointer border-2 border-dashed transition-all duration-200 ${isDragActive
             ? 'border-blue-500 bg-blue-950/20 shadow-lg shadow-blue-900/20'
             : 'border-slate-800 hover:border-slate-600 bg-slate-900/40 hover:bg-slate-900/60'
-        }`}
+          }`}
       >
         <input {...getInputProps()} />
         <Upload size={24} className="mx-auto mb-2 text-slate-400" />
@@ -884,9 +1020,8 @@ export default function Leads() {
               <button
                 key={tab.id}
                 onClick={() => handleFilterChange(tab.id)}
-                className={`tab-pill whitespace-nowrap text-xs ${
-                  isActive ? 'tab-pill-active' : ''
-                }`}
+                className={`tab-pill whitespace-nowrap text-xs ${isActive ? 'tab-pill-active' : ''
+                  }`}
               >
                 {tab.label}
               </button>
@@ -900,9 +1035,8 @@ export default function Leads() {
           <div className="relative flex-1">
             <Search
               size={14}
-              className={`absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none transition-colors ${
-                searchInput ? 'text-blue-400' : 'text-slate-500'
-              }`}
+              className={`absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none transition-colors ${searchInput ? 'text-blue-400' : 'text-slate-500'
+                }`}
             />
             <input
               type="text"
@@ -923,7 +1057,7 @@ export default function Leads() {
           </div>
 
           {/* Status selector dropdown */}
-          <div className="relative sm:w-56 shrink-0">
+          <div className="relative sm:w-52 shrink-0">
             <Filter size={13} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 pointer-events-none" />
             <select
               value={filter}
@@ -941,10 +1075,29 @@ export default function Leads() {
             </select>
             <ChevronDown size={14} className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 pointer-events-none" />
           </div>
+
+          {/* Category (Niche) filter dropdown */}
+          <div className="relative sm:w-52 shrink-0">
+            <Sparkles size={13} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 pointer-events-none" />
+            <select
+              value={nicheFilter}
+              onChange={e => handleNicheFilterChange(e.target.value)}
+              className="input pl-8 pr-8 text-xs appearance-none cursor-pointer"
+            >
+              <option value="">All Categories</option>
+              <option value="0">Unclassified Only</option>
+              {niches.map(n => (
+                <option key={n.id} value={String(n.id)}>
+                  {n.niche_label || n.niche_name}
+                </option>
+              ))}
+            </select>
+            <ChevronDown size={14} className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 pointer-events-none" />
+          </div>
         </div>
 
         {/* Search / Filter result count */}
-        {(search || filter) && (
+        {(search || filter || nicheFilter) && (
           <div className="flex items-center gap-2 text-xs text-slate-400 pt-1">
             <span>
               Found <strong className="text-slate-200">{total.toLocaleString()}</strong> result{total !== 1 ? 's' : ''}
@@ -959,10 +1112,20 @@ export default function Leads() {
                 under status <span className="text-amber-400 font-mono">"{filter}"</span>
               </span>
             )}
+            {nicheFilter && (
+              <span>
+                in category <span className="text-indigo-400 font-mono">
+                  {nicheFilter === '0'
+                    ? 'Unclassified'
+                    : (niches.find(n => String(n.id) === String(nicheFilter))?.niche_label || nicheFilter)}
+                </span>
+              </span>
+            )}
             <button
               onClick={() => {
                 clearSearch()
                 handleFilterChange('')
+                handleNicheFilterChange('')
               }}
               className="text-blue-400 hover:underline font-semibold ml-1"
             >
@@ -982,7 +1145,23 @@ export default function Leads() {
             </span>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              onClick={handleBulkVerifyEmails}
+              className="btn-secondary text-xs py-1.5 px-3 font-semibold border border-sky-700/60 bg-sky-950/40 text-sky-200 hover:bg-sky-900/60 flex items-center gap-1.5"
+              title="Verify DNS/MX deliverability on selected leads"
+            >
+              <ShieldCheck size={13} />
+              <span>Verify Emails</span>
+            </button>
+            <button
+              onClick={handleBulkApproveReady}
+              className="btn-secondary text-xs py-1.5 px-3 font-semibold border border-emerald-700/60 bg-emerald-950/40 text-emerald-200 hover:bg-emerald-900/60 flex items-center gap-1.5"
+              title="Verify MX and approve association so selected leads (including public-provider emails) are ready for campaigns"
+            >
+              <CheckCircle2 size={13} />
+              <span>Approve &amp; Ready</span>
+            </button>
             <button
               onClick={handleBulkAudit}
               className="btn-primary text-xs py-1.5 px-3 font-semibold flex items-center gap-1.5"
@@ -1030,6 +1209,7 @@ export default function Leads() {
               onToggleSelect={toggleOne}
               onEdit={setEditLead}
               onAudit={handleAudit}
+              onVerifyReady={handleVerifyAndReadyLead}
               onDelete={handleDelete}
               isAuditing={lead.status === 'auditing'}
             />
@@ -1141,9 +1321,8 @@ export default function Leads() {
                   return (
                     <tr
                       key={lead.id}
-                      className={`hover:bg-slate-800/40 transition-colors ${
-                        isSelected ? 'bg-blue-950/20' : ''
-                      }`}
+                      className={`hover:bg-slate-800/40 transition-colors ${isSelected ? 'bg-blue-950/20' : ''
+                        }`}
                     >
                       {/* Checkbox */}
                       <td className="py-3 px-4">
@@ -1173,6 +1352,16 @@ export default function Leads() {
                             </span>
                           )}
                         </div>
+                        {lead.niche_label && (
+                          <div className="mt-1">
+                            <span
+                              className="inline-block text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/10 text-indigo-300 border border-indigo-500/20 truncate max-w-[190px]"
+                              title={`Category: ${lead.niche_label}`}
+                            >
+                              {lead.niche_label}
+                            </span>
+                          </div>
+                        )}
                       </td>
 
                       {/* Email & Deliverability */}
@@ -1242,6 +1431,15 @@ export default function Leads() {
                       {/* Actions */}
                       <td className="py-3 px-4 text-right">
                         <div className="flex items-center justify-end gap-1.5">
+                          {(lead.email_verification_status !== 'valid' || !['matched', 'approved'].includes(lead.email_business_association_status) || lead.is_quarantined) && lead.email && (
+                            <button
+                              onClick={() => handleVerifyAndReadyLead(lead)}
+                              className="p-1.5 text-emerald-400 hover:text-emerald-300 rounded hover:bg-emerald-950/40 transition-colors"
+                              title="Verify email MX & approve association as Ready to Send"
+                            >
+                              <ShieldCheck size={13} />
+                            </button>
+                          )}
                           <button
                             onClick={() => setEditLead(lead)}
                             className="p-1.5 text-slate-400 hover:text-white rounded hover:bg-slate-800 transition-colors"

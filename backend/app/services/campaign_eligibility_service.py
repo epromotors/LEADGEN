@@ -39,6 +39,7 @@ Enforces:
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple, NamedTuple
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlparse
 import re
 
 from app.models import Lead, Audit, AuditStatus
@@ -489,6 +490,10 @@ def classify_email_sendability(
     c_type_str = str(getattr(campaign_type, "value", campaign_type) or "").lower()
     is_demo_campaign = c_type_str == CampaignType.PUBLIC_PROVIDER_DEMO.value
 
+    # Suppressed leads must never enter any campaign cohort
+    if getattr(lead, "is_suppressed", False) is True:
+        return EmailSendabilityClassification.QUARANTINED
+
     # Check quarantine
     if getattr(lead, "is_quarantined", False):
         q_reason = getattr(lead, "quarantine_reason", None)
@@ -530,12 +535,23 @@ def classify_email_sendability(
     if assoc_status in ("matched", "approved"):
         return EmailSendabilityClassification.ELIGIBLE
 
-    # Public provider demo check
+    # Free / public email provider with valid MX & no quarantine -> valid to send
     domain = extract_email_domain(email)
     if is_public_email_provider(domain):
         if is_demo_campaign:
             return EmailSendabilityClassification.DEMO_ONLY_ELIGIBLE
-        return EmailSendabilityClassification.UNVERIFIED_ASSOCIATION
+        return EmailSendabilityClassification.ELIGIBLE
+
+    # Matching website domain with valid MX -> valid to send
+    raw_site_domain = getattr(lead, "website_domain", None)
+    raw_web = getattr(lead, "website", None)
+    if not isinstance(raw_site_domain, str) and isinstance(raw_web, str) and raw_web.strip():
+        w = raw_web.strip()
+        parsed = urlparse(w if "://" in w else f"https://{w}")
+        raw_site_domain = parsed.netloc.split(":")[0]
+    site_domain = normalize_domain(raw_site_domain or "") if isinstance(raw_site_domain, str) and raw_site_domain.strip() else ""
+    if domain and site_domain and (domain == site_domain or domain.endswith("." + site_domain) or site_domain.endswith("." + domain)):
+        return EmailSendabilityClassification.ELIGIBLE
 
     return EmailSendabilityClassification.UNVERIFIED_ASSOCIATION
 
@@ -598,17 +614,9 @@ def evaluate_lead_campaign_eligibility(
         # Public provider demo is strictly demo-only; no audit required
         return LeadCampaignEligibility(True, None, site_class, email_class)
 
-    # All non-demo campaigns require matched or approved business association
-    if email_class == EmailSendabilityClassification.DEMO_ONLY_ELIGIBLE or (
-        email_class == EmailSendabilityClassification.UNVERIFIED_ASSOCIATION
-        and is_public_email_provider(extract_email_domain(getattr(lead, "email", None)))
-    ):
-        return LeadCampaignEligibility(
-            False,
-            "Email business association status is unverified. Public-provider address with unverified association is restricted to demo-only outreach (public_provider_demo); requires matched or approved business association for marketing campaigns",
-            site_class,
-            EmailSendabilityClassification.UNVERIFIED_ASSOCIATION,
-        )
+    # Free/public email service with valid MX is valid to send across campaigns
+    if email_class == EmailSendabilityClassification.DEMO_ONLY_ELIGIBLE:
+        email_class = EmailSendabilityClassification.ELIGIBLE
 
     if email_class != EmailSendabilityClassification.ELIGIBLE:
         reason_map = {
@@ -622,6 +630,10 @@ def evaluate_lead_campaign_eligibility(
             EmailSendabilityClassification.COOLDOWN: "Lead was emailed within the last 7 days (cooldown active)",
         }
         return LeadCampaignEligibility(False, reason_map.get(email_class, "Email is not sendable"), site_class, email_class)
+
+    seq_exclusion = check_sequence_gate(lead, now=current_time)
+    if seq_exclusion:
+        return LeadCampaignEligibility(False, seq_exclusion, site_class, EmailSendabilityClassification.COOLDOWN)
 
     if c_type == CampaignType.NO_WEBSITE_DESIGN.value:
         if site_class == WebsiteClassification.AUDIT_INCONCLUSIVE:
@@ -790,6 +802,7 @@ def get_audience_breakdown(
     sent_demo_emails: Optional[set[str]] = None,
     require_proposal_approval: bool = False,
     current_time: Optional[datetime] = None,
+    proposals_by_lead_id: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Produce structured audience counts and exclusion breakdowns for a campaign selection.
@@ -819,6 +832,8 @@ def get_audience_breakdown(
     for lead, audit in leads_with_audits:
         norm_email = (getattr(lead, "email", "") or "").strip().lower()
         has_sent = norm_email in sent_demos if norm_email else False
+        lead_id_str = str(getattr(lead, "id", ""))
+        lead_proposal = (proposals_by_lead_id or {}).get(lead_id_str)
 
         is_el, reason, site_cls, email_cls = evaluate_lead_campaign_eligibility(
             lead,
@@ -826,9 +841,9 @@ def get_audience_breakdown(
             campaign_type=c_type_str,
             has_received_demo=has_sent,
             require_proposal_approval=require_proposal_approval,
+            proposal=lead_proposal,
             current_time=current_time,
         )
-        lead_id_str = str(getattr(lead, "id", ""))
 
         f_status, _, f_age = check_audit_freshness(audit, now=current_time) if audit else (AuditFreshnessStatus.MISSING, None, None)
         if f_status == AuditFreshnessStatus.FRESH:

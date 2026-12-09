@@ -8,6 +8,16 @@ echo    TEB Solutions LeadGen OS — Starting All Services
 echo  ===========================================================
 echo.
 
+:: ── Step 0: Ensure Ollama local AI server is running on port 11434 ───────────
+netstat -ano | findstr :11434 | findstr LISTENING >nul 2>&1
+if errorlevel 1 (
+    if exist "%LOCALAPPDATA%\Programs\Ollama\ollama.exe" (
+        echo  [0/3]  Starting Ollama AI server on port 11434...
+        start /min "TEB Ollama — Local AI :11434" "%LOCALAPPDATA%\Programs\Ollama\ollama.exe" serve
+        timeout /t 2 /nobreak >nul
+    )
+)
+
 :: ── Step 1: Start Backend (FastAPI) in a new window ──────────────────────────
 echo  [1/3]  Starting FastAPI backend on port 8001...
 start "TEB Backend — FastAPI :8001" cmd /k "cd /d %~dp0backend && color 0A && title TEB Backend [FastAPI :8001] && echo. && echo  Backend starting... && echo  API Docs: http://localhost:8001/docs && echo. && python run.py"

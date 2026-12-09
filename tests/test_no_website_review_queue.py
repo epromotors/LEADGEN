@@ -187,7 +187,7 @@ def test_defer_no_website_lead_preserves_unverified():
         mock_lead = Lead(
             id=lead_id,
             business_name="Pending Review Trade Co",
-            email="pending@gmail.com",
+            email="pending@unrelatedcustom.example",
             website="",
             website_association_status="no_website",
             email_verification_status="valid",
@@ -405,7 +405,7 @@ def test_approved_lead_segregated_from_pending_queues():
 
         # Assert stats
         assert queue["stats"]["approved_count"] == 1
-        assert queue["stats"]["campaign_eligible_count"] == 1
+        assert queue["stats"]["campaign_eligible_count"] == 2
 
     asyncio.run(_run())
 

@@ -71,6 +71,35 @@ async def _extract_scalar(res: Any) -> int:
     return 0
 
 
+def _is_postgres_session(db: AsyncSession) -> bool:
+    """Detect a real PostgreSQL SQLAlchemy session (ignoring AsyncMock/SQLite)."""
+    try:
+        if hasattr(db, "_mock_name"):
+            return False
+        bind = db.get_bind()
+        if asyncio.iscoroutine(bind) or hasattr(bind, "_mock_name"):
+            return False
+        dialect = getattr(bind, "dialect", None)
+        return bool(
+            dialect
+            and getattr(dialect, "name", "") == "postgresql"
+            and not hasattr(dialect, "_mock_name")
+        )
+    except Exception:
+        return False
+
+
+def _utc_timestamp_expr(db: AsyncSession, col: Any) -> Any:
+    """
+    Normalize naive TIMESTAMP WITHOUT TIME ZONE columns back to UTC when
+    PostgreSQL stores aware UTC datetimes in the DB session's local timezone
+    (e.g., Asia/Calcutta on Windows).
+    """
+    if _is_postgres_session(db):
+        return func.timezone("UTC", func.timezone(func.current_setting("TIMEZONE"), col))
+    return col
+
+
 async def get_global_sent_count_today(
     db: AsyncSession,
     reference_time: Optional[datetime] = None,
@@ -88,14 +117,16 @@ async def get_global_sent_count_today(
     - These record sets are strictly non-overlapping.
     """
     start_utc, end_utc, _ = get_ist_day_bounds(reference_time)
+    cel_ts = _utc_timestamp_expr(db, CampaignEmailLog.created_at)
+    act_ts = _utc_timestamp_expr(db, ActivityLog.created_at)
 
     # 1. Campaign outbound emails
     stmt_campaign = (
         select(func.count(CampaignEmailLog.id))
         .where(
             CampaignEmailLog.status == "sent",
-            CampaignEmailLog.created_at >= start_utc,
-            CampaignEmailLog.created_at < end_utc,
+            cel_ts >= start_utc,
+            cel_ts < end_utc,
         )
     )
     res_campaign = await db.execute(stmt_campaign)
@@ -107,8 +138,8 @@ async def get_global_sent_count_today(
         select(func.count(ActivityLog.id))
         .where(
             ActivityLog.event_type.in_(["email2_sent", "test_email_sent", "manual_email_sent"]),
-            ActivityLog.created_at >= start_utc,
-            ActivityLog.created_at < end_utc,
+            act_ts >= start_utc,
+            act_ts < end_utc,
         )
     )
     res_activity = await db.execute(stmt_activity)
@@ -127,14 +158,16 @@ async def get_account_sent_count_today(
     """
     start_utc, end_utc, _ = get_ist_day_bounds(reference_time)
     email_clean = account_email.strip().lower()
+    cel_ts = _utc_timestamp_expr(db, CampaignEmailLog.created_at)
+    act_ts = _utc_timestamp_expr(db, ActivityLog.created_at)
 
     # Campaign sends by account
     stmt_campaign = (
         select(func.count(CampaignEmailLog.id))
         .where(
             CampaignEmailLog.status == "sent",
-            CampaignEmailLog.created_at >= start_utc,
-            CampaignEmailLog.created_at < end_utc,
+            cel_ts >= start_utc,
+            cel_ts < end_utc,
             CampaignEmailLog.message.ilike(f"%({email_clean})%"),
         )
     )
@@ -146,8 +179,8 @@ async def get_account_sent_count_today(
         select(func.count(ActivityLog.id))
         .where(
             ActivityLog.event_type.in_(["email2_sent", "test_email_sent", "manual_email_sent"]),
-            ActivityLog.created_at >= start_utc,
-            ActivityLog.created_at < end_utc,
+            act_ts >= start_utc,
+            act_ts < end_utc,
             ActivityLog.message.ilike(f"%{email_clean}%"),
         )
     )
@@ -188,21 +221,39 @@ async def check_global_email_capacity(
     return can_send, current_sent, remaining
 
 
+_IN_FLIGHT_RESERVATIONS: int = 0
+
+
+async def release_global_email_capacity(count: int = 1) -> None:
+    """Release an in-flight quota reservation after DB commit or send failure."""
+    global _IN_FLIGHT_RESERVATIONS
+    async with _IN_PROCESS_LOCK:
+        _IN_FLIGHT_RESERVATIONS = max(0, _IN_FLIGHT_RESERVATIONS - max(0, count))
+
+
 async def claim_global_email_capacity_atomic(
     db: AsyncSession,
     requested_count: int = 1,
     reference_time: Optional[datetime] = None,
+    reserve_in_flight: bool = False,
 ) -> Tuple[bool, int, int]:
     """
     Concurrency-safe check and reservation under advisory lock and async lock.
+    When `reserve_in_flight=True`, holds an in-process reservation until
+    `release_global_email_capacity()` is called so concurrent workers cannot
+    overshoot `GLOBAL_DAILY_EMAIL_CAP` between check and DB commit.
     Returns: (granted, current_sent_today, remaining_today)
     """
+    global _IN_FLIGHT_RESERVATIONS
     async with _IN_PROCESS_LOCK:
         await acquire_quota_lock_if_supported(db)
-        can_send, current_sent, remaining = await check_global_email_capacity(
-            db, requested_count=requested_count, reference_time=reference_time
-        )
-        return can_send, current_sent, remaining
+        current_sent = await get_global_sent_count_today(db, reference_time=reference_time)
+        effective_sent = current_sent + _IN_FLIGHT_RESERVATIONS
+        remaining = max(0, GLOBAL_DAILY_EMAIL_CAP - effective_sent)
+        can_send = (effective_sent + requested_count) <= GLOBAL_DAILY_EMAIL_CAP
+        if can_send and reserve_in_flight:
+            _IN_FLIGHT_RESERVATIONS += requested_count
+        return can_send, effective_sent, remaining
 
 
 async def get_sender_daily_usage(

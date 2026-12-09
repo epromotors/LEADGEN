@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   RefreshCw, Download, ChevronDown, ChevronUp, AlertTriangle, Search, X,
   Globe, ShieldCheck, FileCode, CheckCircle2, AlertCircle, XCircle, ArrowRight,
@@ -775,12 +775,16 @@ function AuditRow({ lead }) {
   const isAudited  = lead.status === 'audited' || lead.status === 'emailed' || lead.status === 'replied' || lead.status === 'converted'
   const isAuditing = lead.status === 'auditing'
   const isNew      = lead.status === 'new'
-  const isSkipped  = audit && audit.error_message && audit.error_message.startsWith('SITE_STATUS:')
+  const isSkipped  = Boolean(
+    (audit && audit.error_message && audit.error_message.startsWith('SITE_STATUS:')) ||
+    (lead.audit_error && lead.audit_error.startsWith('SITE_STATUS:'))
+  )
 
   function getAuditBadge() {
     if (isAuditing) return { cls: 'badge-yellow', text: 'auditing…' }
+    if (lead.audit_status === 'failed') return { cls: 'badge-red', text: 'failed' }
+    if (isSkipped)  return { cls: 'badge-red',  text: 'skipped' }
     if (isNew)      return { cls: 'badge-grey',   text: 'not audited' }
-    if (isAudited && audit && isSkipped) return { cls: 'badge-red',  text: 'skipped' }
     if (isAudited)  return { cls: 'badge-blue',   text: 'audited' }
     return { cls: 'badge-grey', text: lead.status }
   }
@@ -788,32 +792,41 @@ function AuditRow({ lead }) {
   const badge  = getAuditBadge()
   const hasPdf = audit && audit.pdf_path
 
-  // Canonical groups and counts
-  const groups = structuredGroups(audit)
-  const allChecks = groups.flatMap(g => g.checks.map(c => ({ ...c, groupId: g.id, groupLabel: g.label })))
-  const counts = audit ? allChecks.reduce((acc, c) => {
-    const s = c.result?.status || getCheckStatus(c.key, audit); acc[s] = (acc[s] || 0) + 1; return acc
-  }, {}) : {}
-
-  const criticalCount = audit ? allChecks.filter(c => ((c.result?.severity || c.priority) === 'CRITICAL') && ((c.result?.status || getCheckStatus(c.key, audit)) === 'FAIL')).length : 0
-  const highCount = audit ? allChecks.filter(c => ((c.result?.severity || c.priority) === 'HIGH') && ((c.result?.status || getCheckStatus(c.key, audit)) === 'FAIL')).length : 0
+  // Canonical groups and counts (memoized per audit payload)
+  const { groups, allChecks, counts, criticalCount, highCount } = useMemo(() => {
+    if (!audit) {
+      return { groups: [], allChecks: [], counts: {}, criticalCount: 0, highCount: 0 }
+    }
+    const gList = structuredGroups(audit)
+    const checks = gList.flatMap(g => g.checks.map(c => ({ ...c, groupId: g.id, groupLabel: g.label })))
+    const cMap = checks.reduce((acc, c) => {
+      const s = c.result?.status || getCheckStatus(c.key, audit)
+      acc[s] = (acc[s] || 0) + 1
+      return acc
+    }, {})
+    const crit = checks.filter(c => ((c.result?.severity || c.priority) === 'CRITICAL') && ((c.result?.status || getCheckStatus(c.key, audit)) === 'FAIL')).length
+    const high = checks.filter(c => ((c.result?.severity || c.priority) === 'HIGH') && ((c.result?.status || getCheckStatus(c.key, audit)) === 'FAIL')).length
+    return { groups: gList, allChecks: checks, counts: cMap, criticalCount: crit, highCount: high }
+  }, [audit])
 
   // Filtered checks for findings tab
-  const filteredChecks = allChecks.filter(c => {
-    const status = c.result?.status || getCheckStatus(c.key, audit)
-    const priority = (c.result?.severity || c.priority || 'MEDIUM').toUpperCase()
-    if (statusFilter !== 'ALL' && status !== statusFilter) return false
-    if (priorityFilter !== 'ALL' && priority !== priorityFilter) return false
-    if (selectedGroup !== 'ALL' && c.groupId !== selectedGroup) return false
-    if (findingSearch.trim()) {
-      const q = findingSearch.toLowerCase()
-      const matchLabel = c.label.toLowerCase().includes(q)
-      const matchMsg = (c.result?.message || c.why || '').toLowerCase().includes(q)
-      const matchFix = (c.result?.fix || c.fix || '').toLowerCase().includes(q)
-      if (!matchLabel && !matchMsg && !matchFix) return false
-    }
-    return true
-  })
+  const filteredChecks = useMemo(() => {
+    return allChecks.filter(c => {
+      const status = c.result?.status || getCheckStatus(c.key, audit)
+      const priority = (c.result?.severity || c.priority || 'MEDIUM').toUpperCase()
+      if (statusFilter !== 'ALL' && status !== statusFilter) return false
+      if (priorityFilter !== 'ALL' && priority !== priorityFilter) return false
+      if (selectedGroup !== 'ALL' && c.groupId !== selectedGroup) return false
+      if (findingSearch.trim()) {
+        const q = findingSearch.toLowerCase()
+        const matchLabel = c.label.toLowerCase().includes(q)
+        const matchMsg = (c.result?.message || c.why || '').toLowerCase().includes(q)
+        const matchFix = (c.result?.fix || c.fix || '').toLowerCase().includes(q)
+        if (!matchLabel && !matchMsg && !matchFix) return false
+      }
+      return true
+    })
+  }, [allChecks, audit, statusFilter, priorityFilter, selectedGroup, findingSearch])
 
   // URL identity extraction
   const requestedUrl = String(audit?.requested_url || audit?.audited_url || lead.website || '—')
@@ -2686,6 +2699,7 @@ export default function Audits() {
       const res = await getLeads({
         page,
         page_size: pageSize,
+        summary: true,
         ...(statusParam && { status: statusParam }),
         ...(debouncedSearch.trim() && { q: debouncedSearch.trim() }),
       })

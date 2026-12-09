@@ -18,11 +18,13 @@ write to both the rotating file AND stdout (uvicorn's console).
 
 from __future__ import annotations
 
+import atexit
 import logging
 import os
+import queue
 import sys
 from datetime import datetime, timezone, timedelta
-from logging.handlers import TimedRotatingFileHandler
+from logging.handlers import QueueHandler, QueueListener, TimedRotatingFileHandler
 from pathlib import Path
 
 
@@ -73,37 +75,75 @@ class _ISTFormatter(logging.Formatter):
         return redact_sensitive_text(formatted)
 
 
+_LOG_QUEUE: queue.SimpleQueue | None = None
+_LOG_LISTENER: QueueListener | None = None
+MAX_LOG_FILE_BYTES: int = 5 * 1024 * 1024  # 5 MB cap per log file
+
+
 class _ISTRotatingHandler(TimedRotatingFileHandler):
     """
-    Rotates the log file at midnight IST every day.
-    Keeps the 3 most-recent log files (backupCount=3 means today + 2 older days).
+    Rotates the log file at midnight IST OR when the active file reaches
+    `maxBytes` (5 MB), keeping at most `backupCount` rotated files so logs
+    never grow unboundedly or slow down the server.
     """
 
-    def __init__(self, log_dir: Path) -> None:
+    def __init__(self, log_dir: Path, max_bytes: int = MAX_LOG_FILE_BYTES, backup_count: int = 5) -> None:
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / "leadgen.log"
+        self.maxBytes = max_bytes
         super().__init__(
             filename=str(log_path),
-            when="midnight",      # rotate at midnight (local time)
+            when="midnight",      # rotate at midnight IST
             interval=1,           # every 1 day
-            backupCount=3,        # keep today + 2 previous days
+            backupCount=backup_count,
             encoding="utf-8",
             delay=False,
         )
-        # Override the suffix to embed IST date in the rotated filename
         self.suffix = "%Y-%m-%d"
-        self.namer  = self._ist_namer
+        self.namer = self._ist_namer
 
     @staticmethod
     def _ist_namer(default_name: str) -> str:
-        """Rename rotated file to leadgen_YYYY-MM-DD.log using IST date."""
-        base_dir  = os.path.dirname(default_name)
-        ist_date  = datetime.now(tz=IST).strftime("%Y-%m-%d")
-        return os.path.join(base_dir, f"leadgen_{ist_date}.log")
+        """Rename rotated file to leadgen_YYYY-MM-DD[_HHMMSS].log using IST date."""
+        base_dir = os.path.dirname(default_name)
+        ist_now = datetime.now(tz=IST)
+        candidate = os.path.join(base_dir, f"leadgen_{ist_now.strftime('%Y-%m-%d')}.log")
+        if os.path.exists(candidate):
+            candidate = os.path.join(base_dir, f"leadgen_{ist_now.strftime('%Y-%m-%d_%H%M%S')}.log")
+        return candidate
+
+    def shouldRollover(self, record: logging.LogRecord) -> int:  # noqa: N802
+        if super().shouldRollover(record):
+            return 1
+        if self.maxBytes > 0:
+            if self.stream is None:
+                self.stream = self._open()
+            try:
+                self.stream.seek(0, 2)
+                if self.stream.tell() >= self.maxBytes:
+                    return 1
+            except Exception:
+                pass
+        return 0
+
+    def getFilesToDelete(self) -> list[str]:  # noqa: N802
+        dir_name = os.path.dirname(self.baseFilename)
+        try:
+            files = [
+                os.path.join(dir_name, f)
+                for f in os.listdir(dir_name)
+                if f.startswith("leadgen_") and f.endswith(".log")
+            ]
+        except OSError:
+            return []
+        files.sort(key=lambda p: os.path.getmtime(p))
+        if len(files) <= self.backupCount:
+            return []
+        return files[: len(files) - self.backupCount]
 
     def computeRollover(self, current_time: float) -> float:
         """Compute rollover at midnight IST instead of local time."""
-        ist_now  = datetime.fromtimestamp(current_time, tz=IST)
+        ist_now = datetime.fromtimestamp(current_time, tz=IST)
         midnight = ist_now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
         return midnight.timestamp()
 
@@ -112,28 +152,34 @@ class _ISTRotatingHandler(TimedRotatingFileHandler):
 
 def setup_logging(log_dir: Path | None = None) -> None:
     """
-    Configure the root Python logger with:
-    - A rotating IST-aware file handler  →  logs/leadgen*.log
-    - A stream handler                   →  stdout (uvicorn console)
+    Configure the root Python logger with a non-blocking QueueHandler +
+    background QueueListener writing to:
+    - A size-and-time rotating IST-aware file handler  →  logs/leadgen*.log (5 MB cap)
+    - A stream handler                                 →  stdout (uvicorn console)
 
     Call exactly once from main.py before the FastAPI app starts.
     """
-    # Resolve log directory: <project root>/logs  (4 levels up from this file)
+    global _LOG_QUEUE, _LOG_LISTENER
+
     if log_dir is None:
-        # this file: backend/app/logger.py  →  go up to LEADGEN root
         project_root = Path(__file__).resolve().parents[2]
         log_dir = project_root / "logs"
+
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+
+    # Avoid adding duplicate queue handlers if setup_logging is called more than once
+    if any(isinstance(h, QueueHandler) for h in root.handlers):
+        return
 
     fmt = _ISTFormatter(
         fmt="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
     )
 
-    # ── File handler (rotating, IST midnight, 3-day retention) ───────────────
     file_handler = _ISTRotatingHandler(log_dir)
     file_handler.setFormatter(fmt)
     file_handler.setLevel(logging.INFO)
 
-    # ── Console handler (same format, goes to uvicorn stdout) ─────────────────
     if hasattr(sys.stdout, "reconfigure"):
         try:
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -143,32 +189,36 @@ def setup_logging(log_dir: Path | None = None) -> None:
     console_handler.setFormatter(fmt)
     console_handler.setLevel(logging.INFO)
 
-    # ── Root logger ───────────────────────────────────────────────────────────
-    root = logging.getLogger()
-    root.setLevel(logging.INFO)
+    _LOG_QUEUE = queue.SimpleQueue()
+    queue_handler = QueueHandler(_LOG_QUEUE)
+    root.handlers.clear()
+    root.addHandler(queue_handler)
 
-    # Avoid adding duplicate handlers if setup_logging is called more than once
-    if not any(isinstance(h, _ISTRotatingHandler) for h in root.handlers):
-        root.addHandler(file_handler)
-
-    # Replace uvicorn's plain StreamHandler if present; otherwise add ours
-    has_stream = any(
-        isinstance(h, logging.StreamHandler) and not isinstance(h, _ISTRotatingHandler)
-        for h in root.handlers
-    )
-    if not has_stream:
-        root.addHandler(console_handler)
+    _LOG_LISTENER = QueueListener(_LOG_QUEUE, file_handler, console_handler, respect_handler_level=True)
+    _LOG_LISTENER.start()
+    atexit.register(shutdown_logging)
 
     # Silence noisy third-party loggers
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
-    logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)  # set to INFO to log SQL
-    logging.getLogger("uvicorn.access").setLevel(logging.WARNING)     # reduce HTTP access spam
+    logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
+    logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
 
     logging.getLogger(__name__).info(
-        "Logging initialised -> %s [retention: 3 days, rotation: midnight IST]",
+        "Logging initialised -> %s [async queue, 5 MB max/file, 5 backups, IST midnight]",
         log_dir / "leadgen.log",
     )
+
+
+def shutdown_logging() -> None:
+    """Flush and stop the background log listener cleanly on exit."""
+    global _LOG_LISTENER
+    if _LOG_LISTENER is not None:
+        try:
+            _LOG_LISTENER.stop()
+        except Exception:
+            pass
+        _LOG_LISTENER = None
 
 
 def get_log_dir() -> Path:

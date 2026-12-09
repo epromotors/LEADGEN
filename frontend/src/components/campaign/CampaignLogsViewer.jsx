@@ -39,6 +39,7 @@ export default function CampaignLogsViewer({ campaignId, onRetryDone }) {
   const [retrying, setRetrying] = useState(false)
   const [statusFilter, setStatusFilter] = useState('all') // 'all' | 'sent' | 'failed' | 'skipped'
   const [searchQuery, setSearchQuery] = useState('')
+  const [visibleLimit, setVisibleLimit] = useState(50)
 
   async function loadLogs() {
     setLoading(true)
@@ -105,6 +106,11 @@ export default function CampaignLogsViewer({ campaignId, onRetryDone }) {
       return true
     })
   }, [uniqueLogs, statusFilter, searchQuery])
+
+  const visibleLogs = useMemo(
+    () => filteredLogs.slice(0, visibleLimit),
+    [filteredLogs, visibleLimit]
+  )
 
   if (loading && !logs) {
     return (
@@ -199,7 +205,7 @@ export default function CampaignLogsViewer({ campaignId, onRetryDone }) {
                 </td>
               </tr>
             ) : (
-              filteredLogs.map(log => {
+              visibleLogs.map(log => {
                 const isSent = log.status === 'sent'
                 const isFailed = log.status === 'failed'
                 const isSkipped = log.status === 'skipped'
@@ -268,6 +274,17 @@ export default function CampaignLogsViewer({ campaignId, onRetryDone }) {
           </tbody>
         </table>
       </div>
+      {filteredLogs.length > visibleLimit && (
+        <div className="p-2.5 text-center border-t border-slate-800/70 bg-slate-900/40">
+          <button
+            type="button"
+            onClick={() => setVisibleLimit((n) => n + 50)}
+            className="text-xs font-semibold text-blue-400 hover:text-blue-300 cursor-pointer"
+          >
+            Show 50 more ({filteredLogs.length - visibleLimit} remaining)
+          </button>
+        </div>
+      )}
     </div>
   )
 }

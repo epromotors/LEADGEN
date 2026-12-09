@@ -133,11 +133,16 @@ class EmailVerifierService:
         dns_timeout_seconds: float = 4.0,
         cache_ttl_seconds: int = 300,
         max_dns_concurrency: int = 5,
+        max_dns_cache_size: int = 2048,
     ):
         self.dns_timeout = dns_timeout_seconds
         self.cache_ttl = cache_ttl_seconds
+        self.max_dns_cache_size = max_dns_cache_size
         self._semaphore = asyncio.Semaphore(max_dns_concurrency)
-        self._dns_cache: dict[str, tuple[float, list[str], bool]] = {}  # domain -> (timestamp, mx_list, has_mx)
+        self._dns_cache: dict[str, tuple[float, list[str], bool, str | None]] = {}
+        self._resolver = dns.asyncresolver.Resolver()
+        self._resolver.timeout = self.dns_timeout
+        self._resolver.lifetime = self.dns_timeout
 
     @property
     def smtp_enabled(self) -> bool:
@@ -196,12 +201,8 @@ class EmailVerifierService:
         """
         Asynchronously resolves MX records for a domain, sorted by preference.
         """
-        resolver = dns.asyncresolver.Resolver()
-        resolver.timeout = self.dns_timeout
-        resolver.lifetime = self.dns_timeout
-
         try:
-            answers = await resolver.resolve(domain, "MX")
+            answers = await self._resolver.resolve(domain, "MX")
             # Sort by priority/preference ascending
             sorted_records = sorted(answers, key=lambda r: r.preference)
             return [str(r.exchange).rstrip(".") for r in sorted_records]
@@ -212,45 +213,54 @@ class EmailVerifierService:
         """
         Asynchronously resolves A/AAAA records for RFC 5321 fallback.
         """
-        resolver = dns.asyncresolver.Resolver()
-        resolver.timeout = self.dns_timeout
-        resolver.lifetime = self.dns_timeout
-
         try:
-            answers = await resolver.resolve(domain, "A")
+            answers = await self._resolver.resolve(domain, "A")
             return [str(r.address) for r in answers]
         except Exception:
             return []
 
+    def _put_dns_cache(self, domain: str, now: float, records: list[str], has_valid: bool, err: str | None) -> None:
+        if len(self._dns_cache) >= self.max_dns_cache_size:
+            # Evict oldest entry (insertion-ordered dict)
+            oldest_key = next(iter(self._dns_cache), None)
+            if oldest_key is not None:
+                self._dns_cache.pop(oldest_key, None)
+        self._dns_cache[domain] = (now, records, has_valid, err)
+
     async def _resolve_dns_cached(self, domain: str) -> tuple[list[str], bool, str | None]:
         """
-        Resolves MX records with caching and A-record fallback.
+        Resolves MX records with bounded TTL caching (including negative NXDOMAIN) and A-record fallback.
         Returns (records_list, has_valid_records, error_string).
         """
         now = time.time()
         if domain in self._dns_cache:
-            ts, records, has_mx = self._dns_cache[domain]
-            if now - ts < self.cache_ttl:
-                return records, has_mx, None
+            ts, records, has_mx, cached_err = self._dns_cache[domain]
+            ttl = self.cache_ttl if has_mx else min(self.cache_ttl, 60)
+            if now - ts < ttl:
+                return records, has_mx, cached_err
 
         async with self._semaphore:
             try:
                 mx_records = await self._resolve_mx(domain)
                 if mx_records:
-                    self._dns_cache[domain] = (now, mx_records, True)
+                    self._put_dns_cache(domain, now, mx_records, True, None)
                     return mx_records, True, None
 
                 # Fallback to A record
                 a_records = await self._resolve_a(domain)
                 if a_records:
                     fallback = [f"{a} (A-fallback)" for a in a_records]
-                    self._dns_cache[domain] = (now, fallback, True)
+                    self._put_dns_cache(domain, now, fallback, True, None)
                     return fallback, True, None
 
-                return [], False, "No MX or A records found for domain"
+                err = "No MX or A records found for domain"
+                self._put_dns_cache(domain, now, [], False, err)
+                return [], False, err
 
             except dns.resolver.NXDOMAIN:
-                return [], False, "Domain does not exist (NXDOMAIN)"
+                err = "Domain does not exist (NXDOMAIN)"
+                self._put_dns_cache(domain, now, [], False, err)
+                return [], False, err
             except dns.exception.Timeout:
                 return [], False, "DNS resolution timed out"
             except Exception as e:
@@ -272,10 +282,27 @@ class EmailVerifierService:
         - Runs in asyncio.to_thread to avoid blocking the event loop.
         - Sends NO message content (only HELO -> MAIL FROM -> RCPT TO -> RSET/QUIT).
         """
+        def _recv_smtp_response(sock: socket.socket) -> str:
+            chunks: list[str] = []
+            while True:
+                data = sock.recv(1024)
+                if not data:
+                    break
+                text = data.decode("latin-1", errors="ignore")
+                chunks.append(text)
+                lines = [ln for ln in "".join(chunks).splitlines() if ln.strip()]
+                if lines and (len(lines[-1]) < 4 or lines[-1][3] == " "):
+                    break
+            return "".join(chunks)
+
         def _sync_probe() -> dict[str, Any]:
-            # Step 1: Resolve MX host IP to ensure it's not a private/loopback destination
+            # Step 1: Resolve MX host IP (IPv4/IPv6) to ensure it's not a private/loopback destination
             try:
-                ip_addr = socket.gethostbyname(mx_host)
+                addr_infos = socket.getaddrinfo(mx_host, 25, type=socket.SOCK_STREAM)
+                if not addr_infos:
+                    return {"status": "error", "code": None, "message": "MX host resolution returned no addresses"}
+                family, socktype, proto, _, sockaddr = addr_infos[0]
+                ip_addr = sockaddr[0]
             except Exception as e:
                 return {"status": "error", "code": None, "message": f"MX host resolution failed: {e}"}
 
@@ -283,25 +310,25 @@ class EmailVerifierService:
                 return {"status": "blocked", "code": None, "message": f"SSRF blocked: IP {ip_addr} is private/reserved"}
 
             # Step 2: Connect socket with strict timeout
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s = socket.socket(family, socktype, proto)
             s.settimeout(timeout)
             try:
-                s.connect((ip_addr, 25))
-                banner = s.recv(1024).decode("latin-1", errors="ignore")
+                s.connect(sockaddr)
+                banner = _recv_smtp_response(s)
                 if not banner.startswith("220"):
                     s.close()
                     return {"status": "error", "code": None, "message": f"Invalid SMTP banner: {banner[:100]}"}
 
                 # Step 3: HELO
                 s.sendall(b"EHLO leadgen.verify\r\n")
-                ehlo_resp = s.recv(1024).decode("latin-1", errors="ignore")
+                ehlo_resp = _recv_smtp_response(s)
                 if not (ehlo_resp.startswith("250") or ehlo_resp.startswith("220")):
                     s.sendall(b"HELO leadgen.verify\r\n")
-                    s.recv(1024)
+                    _recv_smtp_response(s)
 
                 # Step 4: MAIL FROM
                 s.sendall(b"MAIL FROM:<verify@leadgen.local>\r\n")
-                mf_resp = s.recv(1024).decode("latin-1", errors="ignore")
+                mf_resp = _recv_smtp_response(s)
                 if not mf_resp.startswith("250"):
                     s.sendall(b"QUIT\r\n")
                     s.close()
@@ -309,7 +336,7 @@ class EmailVerifierService:
 
                 # Step 5: RCPT TO
                 s.sendall(f"RCPT TO:<{email}>\r\n".encode("latin-1"))
-                rcpt_resp = s.recv(1024).decode("latin-1", errors="ignore")
+                rcpt_resp = _recv_smtp_response(s)
 
                 # Parse response code
                 code = None

@@ -97,8 +97,8 @@ def is_internal(url: str, base_domain: str) -> bool:
     """
     try:
         parsed = urllib.parse.urlparse(url)
-        host = parsed.netloc.lower().split(":")[0].lstrip("www.")
-        base = base_domain.lower().split(":")[0].lstrip("www.")
+        host = parsed.netloc.lower().split(":")[0].removeprefix("www.")
+        base = base_domain.lower().split(":")[0].removeprefix("www.")
         return host == base or host == ""
     except Exception:
         return False
@@ -325,8 +325,11 @@ def crawl_site(
     logger.info("[crawler] Starting crawl for %s (max_pages=%d)", base_url, max_pages)
     domain = get_domain(norm_base)
 
+    from collections import deque
+    import threading
     visited: set[str] = set()
-    queue: list[str] = [norm_base]
+    queue: deque[str] = deque([norm_base])
+    queued: set[str] = {norm_base}
     pages: list[dict] = []
 
     # 1. Sitemap Discovery
@@ -334,11 +337,26 @@ def crawl_site(
     sitemap_set = set(sitemap_urls)
 
     for u in _prioritize_urls(sitemap_urls, norm_base):
-        if u not in queue:
+        if u not in queued:
             queue.append(u)
+            queued.add(u)
+
+    _thread_local = threading.local()
+    _worker_sessions: list = []
+    _sessions_lock = threading.Lock()
+
+    def _get_worker_session():
+        sess = getattr(_thread_local, "session", None)
+        if sess is None:
+            from auditor.core import make_session
+            sess = make_session()
+            _thread_local.session = sess
+            with _sessions_lock:
+                _worker_sessions.append(sess)
+        return sess
 
     def fetch_one(url):
-        return fetch_page(url, session)
+        return fetch_page(url, _get_worker_session())
 
     discovered_via_links: set[str] = set()
     canonical_targets: dict[str, str] = {}
@@ -356,7 +374,8 @@ def crawl_site(
             batch = []
             batch_limit = min(CRAWL_WORKERS, max_pages - len(pages))
             while queue and len(batch) < batch_limit:
-                candidate_url = queue.pop(0)
+                candidate_url = queue.popleft()
+                queued.discard(candidate_url)
                 if candidate_url in visited:
                     continue
                 visited.add(candidate_url)
@@ -431,17 +450,27 @@ def crawl_site(
                                 other_links.append(norm_link)
 
                     for n in reversed(nav_links):
-                        if n not in queue and n not in visited:
-                            queue.insert(0, n)
+                        if n not in queued and n not in visited:
+                            queue.appendleft(n)
+                            queued.add(n)
                     for o in other_links:
-                        if o not in queue and o not in visited:
+                        if o not in queued and o not in visited:
                             queue.append(o)
+                            queued.add(o)
 
                     if len(queue) > 500:
-                        queue = _prioritize_urls(queue, norm_base)[:500]
+                        trimmed = _prioritize_urls(list(queue), norm_base)[:500]
+                        queue = deque(trimmed)
+                        queued = set(trimmed)
 
                 if len(pages) >= max_pages:
                     break
+
+    for _ws in _worker_sessions:
+        try:
+            _ws.close()
+        except Exception:
+            pass
 
     elapsed_ms = round((time.perf_counter() - t_start) * 1000)
     logger.info(

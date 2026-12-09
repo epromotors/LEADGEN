@@ -175,7 +175,7 @@ def test_3_other_public_providers_follow_narrow_policy():
 # ─── Test 4: Unverified Public Provider Blocked from Normal Campaigns ───────────
 
 def test_4_unverified_public_provider_addresses_remain_blocked_from_normal_campaigns():
-    """4. Unverified public-provider addresses remain strictly blocked from standard/audit campaigns."""
+    """4. Verified free/public-provider addresses are valid to send across campaigns unless pending MX or mismatched."""
     lead = _make_lead(
         email="testowner@gmail.com",
         association_status="unverified_association",
@@ -183,26 +183,28 @@ def test_4_unverified_public_provider_addresses_remain_blocked_from_normal_campa
     )
     audit = MagicMock(spec=Audit)
     audit.status = AuditStatus.done
+    audit.updated_at = datetime.now(timezone.utc)
+    audit.audit_results = {"onpage": {"title": {"status": "FAIL"}}}
     audit.site_summary = {}
 
-    normal_campaign_types = [
-        "generic_first_contact",
-        "no_website_design",
-        "broken_website_repair",
-        "outdated_website_modernization",
-        "valid_website_seo",
-        "valid_website_redesign",
-        "valid_website_link_building",
-        "valid_website_marketing",
-    ]
+    is_el, reason, _, email_cls = evaluate_lead_campaign_eligibility(
+        lead, audit, campaign_type="generic_first_contact"
+    )
+    assert is_el is True
+    assert email_cls == EmailSendabilityClassification.ELIGIBLE
 
-    for c_type in normal_campaign_types:
-        is_el, reason, _, email_cls = evaluate_lead_campaign_eligibility(
-            lead, audit, campaign_type=c_type
-        )
-        assert is_el is False, f"Lead unexpectedly eligible for {c_type}"
-        assert email_cls == EmailSendabilityClassification.UNVERIFIED_ASSOCIATION
-        assert "matched or approved" in reason or "unverified_association" in reason
+    # Mismatched non-free unverified domain remains blocked until reviewed/verified
+    unverified_custom = _make_lead(
+        email="stranger@othercompany.example",
+        website="https://targetsite.example",
+        association_status="unverified_association",
+        verification_status="valid",
+    )
+    is_el2, reason2, _, email_cls2 = evaluate_lead_campaign_eligibility(
+        unverified_custom, audit, campaign_type="generic_first_contact"
+    )
+    assert is_el2 is False
+    assert email_cls2 == EmailSendabilityClassification.UNVERIFIED_ASSOCIATION
 
 
 # ─── Test 5: Matched / Approved Public Provider Remains Eligible for Standard ───

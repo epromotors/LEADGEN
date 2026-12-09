@@ -269,6 +269,7 @@ class CampaignCreate(BaseModel):
     campaign_type: Optional[str] = "generic_first_contact"
     audit_references: dict = Field(default_factory=dict)
     scheduled_at: Optional[datetime] = None
+    skip_ineligible: bool = False
 
 
 class CampaignResponse(UTCBase):

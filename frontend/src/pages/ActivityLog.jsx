@@ -55,6 +55,7 @@ export default function ActivityLog() {
   const [error, setError] = useState('')
   const [category, setCategory] = useState('All')
   const [query, setQuery] = useState('')
+  const [visibleLimit, setVisibleLimit] = useState(50)
 
   async function fetchEvents() {
     setLoading(true)
@@ -81,6 +82,11 @@ export default function ActivityLog() {
       return categoryMatch && (!term || text.includes(term))
     })
   }, [events, category, query])
+
+  const visibleEvents = useMemo(
+    () => filteredEvents.slice(0, visibleLimit),
+    [filteredEvents, visibleLimit]
+  )
 
   return (
     <div className="p-5 sm:p-8 page-enter">
@@ -126,12 +132,17 @@ export default function ActivityLog() {
           <div className="py-16 text-center text-slate-500"><ActivityIcon size={32} className="mx-auto mb-2 opacity-30" /><p className="text-sm">{events.length ? 'No events match the active filters.' : 'No activity recorded yet.'}</p></div>
         ) : (
           <div className="divide-y divide-surface-border">
-            {filteredEvents.map((event) => {
+            {visibleEvents.map((event) => {
               const meta = eventMeta(event.event_type)
               const Icon = meta.icon
               const result = outcome(event.event_type)
               const timestamp = parseUTC(event.created_at)
-              return (
+              const visibleEvents = useMemo(
+    () => filteredEvents.slice(0, visibleLimit),
+    [filteredEvents, visibleLimit]
+  )
+
+  return (
                 <article key={event.id} className="grid gap-3 px-4 py-4 transition-colors hover:bg-surface-hover/30 sm:px-6 md:grid-cols-[minmax(170px,1.4fr)_130px_minmax(100px,.8fr)_110px] md:items-start md:gap-4">
                   <div className="flex min-w-0 gap-3">
                     <div className={`mt-0.5 shrink-0 rounded-lg p-2 ${meta.bg}`}><Icon size={15} className={meta.color} /></div>
@@ -143,6 +154,17 @@ export default function ActivityLog() {
                 </article>
               )
             })}
+            {filteredEvents.length > visibleLimit && (
+              <div className="p-3 text-center bg-slate-900/40">
+                <button
+                  type="button"
+                  onClick={() => setVisibleLimit((n) => n + 50)}
+                  className="text-xs font-semibold text-blue-400 hover:text-blue-300 cursor-pointer"
+                >
+                  Show 50 more ({filteredEvents.length - visibleLimit} remaining)
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>

@@ -281,12 +281,31 @@ async def check_campaign_audience(
         select(Lead).options(selectinload(Lead.audit)).where(Lead.id.in_(lead_uuids))
     )
     leads = leads_result.scalars().all()
+    c_type = (body.campaign_type or "generic_first_contact").lower()
+    req_approval = bool(body.require_proposal_approval) or (c_type == "technical_seo_proposal")
+    proposals_by_lead_id: Dict[str, Dict[str, Any]] = {}
+    if req_approval:
+        try:
+            from app.models import ServiceProposal
+            from app.services.proposal_service import ProposalService
+            prop_res = await db.execute(
+                select(ServiceProposal)
+                .where(ServiceProposal.lead_id.in_(lead_uuids))
+                .order_by(ServiceProposal.updated_at.desc())
+            )
+            for row in prop_res.scalars().all():
+                lid_key = str(row.lead_id)
+                if lid_key not in proposals_by_lead_id:
+                    proposals_by_lead_id[lid_key] = ProposalService._row_to_dict(row)
+        except Exception:
+            pass
     pairs = [(lead, lead.audit) for lead in leads]
     return get_audience_breakdown(
         pairs,
-        body.campaign_type or "generic_first_contact",
+        c_type,
         sent_demo_emails=sent_demo_emails,
-        require_proposal_approval=bool(body.require_proposal_approval),
+        require_proposal_approval=req_approval,
+        proposals_by_lead_id=proposals_by_lead_id,
     )
 
 
@@ -457,25 +476,65 @@ async def create_campaign(
         sent_demo_emails = {row[0] for row in demo_result.fetchall() if row[0]}
 
     # Check authoritative campaign eligibility & audit freshness for each lead
-    for sample_lead in leads:
+    req_approval = (c_type == "technical_seo_proposal")
+    proposals_by_lead_id: Dict[str, Dict[str, Any]] = {}
+    if req_approval and lead_ids:
+        try:
+            from app.models import ServiceProposal
+            from app.services.proposal_service import ProposalService
+            prop_res = await db.execute(
+                select(ServiceProposal)
+                .where(ServiceProposal.lead_id.in_(lead_ids))
+                .order_by(ServiceProposal.updated_at.desc())
+            )
+            for row in prop_res.scalars().all():
+                lid_key = str(row.lead_id)
+                if lid_key not in proposals_by_lead_id:
+                    proposals_by_lead_id[lid_key] = ProposalService._row_to_dict(row)
+        except Exception:
+            pass
+
+    leads_by_id = {str(lead.id): lead for lead in leads}
+    ordered_leads = [leads_by_id[str(lid)] for lid in lead_ids if str(lid) in leads_by_id]
+
+    ineligible_errors: List[str] = []
+    eligible_leads: List[Lead] = []
+    for sample_lead in ordered_leads:
         normalized_email = (sample_lead.email or "").strip().lower()
         is_el, el_reason, _, _ = evaluate_lead_campaign_eligibility(
             sample_lead,
             audit=getattr(sample_lead, "audit", None),
             campaign_type=c_type,
             has_received_demo=normalized_email in sent_demo_emails,
+            require_proposal_approval=req_approval,
+            proposal=proposals_by_lead_id.get(str(sample_lead.id)),
         )
         if not is_el:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Selected lead '{sample_lead.business_name}' is not campaign-ready: {el_reason}",
+            ineligible_errors.append(
+                f"Selected lead '{sample_lead.business_name}' is not campaign-ready: {el_reason}"
             )
+        else:
+            eligible_leads.append(sample_lead)
 
+    if ineligible_errors and not body.skip_ineligible:
+        extra = f" (+{len(ineligible_errors) - 1} more ineligible lead(s))" if len(ineligible_errors) > 1 else ""
+        raise HTTPException(
+            status_code=400,
+            detail=f"{ineligible_errors[0]}{extra}",
+        )
+
+    if not eligible_leads:
+        detail_msg = ineligible_errors[0] if ineligible_errors else "No eligible leads remain for this campaign."
+        raise HTTPException(status_code=400, detail=detail_msg)
+
+    from app.services.niche_template_service import NicheTemplateError
     audit_references = {}
-    if leads:
+    ready_leads: List[Lead] = []
+    render_errors: List[str] = []
+    if eligible_leads:
         accounts = settings.get_smtp_accounts()
         sender = accounts[0] if accounts else None
-        for sample_lead in leads:
+        for sample_lead in eligible_leads:
             try:
                 rendered = TemplateRenderer.render_campaign_email(
                     template=body.template,
@@ -487,8 +546,20 @@ async def create_campaign(
                 )
                 if rendered.get("content_strategy") == "audit_generated":
                     audit_references[str(sample_lead.id)] = rendered["audit_reference"]
-            except TemplateRenderingError as err:
-                raise HTTPException(status_code=400, detail=f"Invalid campaign template: {str(err)}")
+                ready_leads.append(sample_lead)
+            except (TemplateRenderingError, NicheTemplateError) as err:
+                render_errors.append(f"'{sample_lead.business_name}': {str(err)}")
+
+    if render_errors and not body.skip_ineligible:
+        raise HTTPException(status_code=400, detail=f"Invalid campaign template: {render_errors[0]}")
+
+    if not ready_leads:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid campaign template: {render_errors[0] if render_errors else 'No valid leads could be rendered.'}",
+        )
+
+    final_lead_ids = [str(l.id) for l in ready_leads]
 
     has_audit_col = await has_campaign_audit_references_column(db)
     check_audit_campaign_schema_readiness(c_type, audit_references, has_audit_col)
@@ -496,7 +567,7 @@ async def create_campaign(
     init_status = CampaignStatus.scheduled if body.scheduled_at else CampaignStatus.draft
     campaign = Campaign(
         name=body.name,
-        lead_ids=[str(lid) for lid in lead_ids],
+        lead_ids=final_lead_ids,
         template=body.template,
         subject_template=body.subject_template,
         campaign_type=c_type,
@@ -524,7 +595,7 @@ async def create_campaign(
 
     db.add(ActivityLog(
         event_type="campaign_created",
-        message=f"Campaign '{body.name}' created with {len(body.lead_ids)} leads.",
+        message=f"Campaign '{body.name}' created with {len(final_lead_ids)} leads.",
     ))
     await db.commit()
     return campaign
@@ -927,14 +998,14 @@ async def retry_failed_leads(
 
     db.add(ActivityLog(
         event_type="campaign_retry",
-        message=f"Campaign '{campaign.name}' retrying {len(truly_failed_ids)} failed emails.",
+        message=f"Campaign '{campaign.name}' retrying {len(safe_retry_ids)} failed emails.",
     ))
     await db.commit()
 
     return {
-        "message": f"Retrying {len(truly_failed_ids)} failed emails.",
+        "message": f"Retrying {len(safe_retry_ids)} failed emails.",
         "campaign_id": str(campaign_id),
-        "retrying_count": len(truly_failed_ids),
+        "retrying_count": len(safe_retry_ids),
     }
 
 

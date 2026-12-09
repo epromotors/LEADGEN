@@ -237,9 +237,22 @@ async def run_batched(
                     await _claim_session_lead(session_id, lid)
                 logger.info(f"[batch-w{worker_id}] Starting audit for lead {lid}")
                 await run_audit(lid)
-                succeeded = True
-                _BATCH_STATS["succeeded"] += 1
-                logger.info(f"[batch-w{worker_id}] Finished audit for lead {lid}")
+                audit_status = None
+                try:
+                    async with AsyncSessionLocal() as sdb:
+                        audit_status = await sdb.scalar(
+                            select(Audit.status).where(Audit.lead_id == uuid.UUID(lid))
+                        )
+                except Exception:
+                    audit_status = None
+                if audit_status == AuditStatus.failed:
+                    succeeded = False
+                    _BATCH_STATS["failed"] = _BATCH_STATS.get("failed", 0) + 1
+                    logger.warning(f"[batch-w{worker_id}] Audit finished with FAILED status for lead {lid}")
+                else:
+                    succeeded = True
+                    _BATCH_STATS["succeeded"] += 1
+                    logger.info(f"[batch-w{worker_id}] Finished audit for lead {lid}")
             except RuntimeError as exc:
                 # Claim rejected — session is paused or cancelled.  Requeue the
                 # lead so Pause → Resume (same process) can pick it up again.
@@ -328,9 +341,9 @@ async def trigger_audit(
     result = await db.execute(select(Audit).where(Audit.lead_id == lead_id))
     existing = result.scalar_one_or_none()
 
-    if existing and existing.status == AuditStatus.running:
+    if existing and existing.status in (AuditStatus.running, AuditStatus.pending):
         return {
-            "message": "Audit already in progress for this lead.",
+            "message": "Audit already in progress or queued for this lead.",
             "audit_id": str(existing.id),
         }
 
@@ -744,14 +757,28 @@ async def trigger_all_audits(
     triggered = 0
     lead_ids_to_audit: list[str] = []
 
+    target_leads = leads[:limit] if limit is not None else leads
+    existing_audits_by_lead = {}
+    batch_audit_lookup_done = False
+    if len(target_leads) > 1:
+        target_uuids = [l.id for l in target_leads]
+        aud_res = await db.execute(select(Audit).where(Audit.lead_id.in_(target_uuids)))
+        aud_rows = aud_res.scalars().all()
+        if not aud_rows or all(isinstance(a, Audit) for a in aud_rows):
+            existing_audits_by_lead = {aud.lead_id: aud for aud in aud_rows}
+            batch_audit_lookup_done = True
+
     for lead in leads:
         if limit is not None and triggered >= limit:
             break
 
-        audit_result = await db.execute(
-            select(Audit).where(Audit.lead_id == lead.id)
-        )
-        existing = audit_result.scalar_one_or_none()
+        if batch_audit_lookup_done:
+            existing = existing_audits_by_lead.get(lead.id)
+        else:
+            audit_result = await db.execute(
+                select(Audit).where(Audit.lead_id == lead.id)
+            )
+            existing = audit_result.scalar_one_or_none()
 
         if existing and existing.status in (AuditStatus.pending, AuditStatus.running):
             continue  # never schedule an already-active audit
@@ -921,7 +948,10 @@ async def download_pdf(lead_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     if not os.path.exists(audit.pdf_path):
         raise HTTPException(status_code=404, detail="PDF file not found on disk.")
     lead = await db.get(Lead, lead_id)
-    filename = f"TEB-SEO-Audit-{lead.business_name.replace(' ', '_')}.pdf"
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found.")
+    safe_name = (lead.business_name or "lead").replace(" ", "_")
+    filename = f"TEB-SEO-Audit-{safe_name}.pdf"
     return FileResponse(audit.pdf_path, media_type="application/pdf", filename=filename)
 
 

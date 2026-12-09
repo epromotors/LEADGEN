@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react'
+import React, { useState, useEffect, useCallback, useRef } from 'react'
 import {
   Inbox, RefreshCw, TrendingUp, Mail, AlertTriangle,
   Server, ShieldCheck, CheckCircle2, XCircle, ClipboardList
@@ -8,7 +8,8 @@ import {
   getConvertedLeads,
   getAllReplies,
   getReplyStats,
-  checkRepliesNow,
+  checkReplies,
+  getReplySyncStatus,
   reclassifyReply,
   deleteLead,
   getNeedsReview,
@@ -47,8 +48,11 @@ export default function InboxPage() {
   // Stats & sync state
   const [stats, setStats] = useState(null)
   const [syncing, setSyncing] = useState(false)
+  const [syncProgress, setSyncProgress] = useState(null)
   const [lastSynced, setLastSynced] = useState(null)
   const [syncResult, setSyncResult] = useState(null)
+  const syncPollRef = useRef(null)
+  const syncPollInFlightRef = useRef(false)
 
   // Modals state
   const [previewLead, setPreviewLead] = useState(null)
@@ -111,10 +115,72 @@ export default function InboxPage() {
     }
   }, [needsReviewPage])
 
-  // Initial load
+  const refreshInboxData = useCallback(async () => {
+    await fetchStats()
+    if (activeTab === 'converted') await fetchConverted(true)
+    if (activeTab === 'all_replies') await fetchAllReplies(true)
+    if (activeTab === 'needs_review') await fetchNeedsReview(true)
+  }, [fetchStats, activeTab, fetchConverted, fetchAllReplies, fetchNeedsReview])
+
+  const stopSyncPolling = useCallback(() => {
+    if (syncPollRef.current) {
+      clearInterval(syncPollRef.current)
+      syncPollRef.current = null
+    }
+  }, [])
+
+  const startSyncPolling = useCallback(() => {
+    stopSyncPolling()
+    syncPollRef.current = setInterval(async () => {
+      if (syncPollInFlightRef.current) return
+      syncPollInFlightRef.current = true
+      try {
+        const res = await getReplySyncStatus()
+        const st = res.data
+        setSyncProgress(st)
+        if (!st?.running) {
+          stopSyncPolling()
+          setSyncing(false)
+          if (st?.phase === 'error' || st?.error) {
+            const msg = st?.error || 'Sync failed. Verify Hostinger IMAP credentials.'
+            setError(msg)
+            toast.error(msg)
+          } else {
+            if (st?.stats) setSyncResult(st.stats)
+            setLastSynced(st?.finished_at ? new Date(st.finished_at) : new Date())
+            toast.success(
+              st?.stats
+                ? `Inbox sync complete: ${st.stats.fetched || 0} fetched`
+                : 'IMAP inbox synchronization finished'
+            )
+            await refreshInboxData()
+          }
+        }
+      } catch {
+        // Ignore transient poll errors while background sync runs
+      } finally {
+        syncPollInFlightRef.current = false
+      }
+    }, 2000)
+  }, [stopSyncPolling, refreshInboxData])
+
+  // Initial load + resume polling if background sync is already active
   useEffect(() => {
     fetchStats()
-  }, [fetchStats])
+    getReplySyncStatus()
+      .then((res) => {
+        if (res.data?.running) {
+          setSyncing(true)
+          setSyncProgress(res.data)
+          startSyncPolling()
+        } else if (res.data?.stats) {
+          setSyncResult(res.data.stats)
+          if (res.data.finished_at) setLastSynced(new Date(res.data.finished_at))
+        }
+      })
+      .catch(() => {})
+    return () => stopSyncPolling()
+  }, [fetchStats, startSyncPolling, stopSyncPolling])
 
   useEffect(() => {
     if (activeTab === 'converted') {
@@ -126,26 +192,20 @@ export default function InboxPage() {
     }
   }, [activeTab, fetchConverted, fetchAllReplies, fetchNeedsReview])
 
-  // Sync inbox trigger
+  // Sync inbox trigger (non-blocking background task + 2s status polling)
   const handleSync = async () => {
     setSyncing(true)
     setSyncResult(null)
     setError('')
     try {
-      const res = await checkRepliesNow()
-      setSyncResult(res.data)
-      setLastSynced(new Date())
-      toast.success('IMAP inbox synchronization finished')
-      await fetchStats()
-      if (activeTab === 'converted') await fetchConverted(true)
-      if (activeTab === 'all_replies') await fetchAllReplies(true)
-      if (activeTab === 'needs_review') await fetchNeedsReview(true)
+      const res = await checkReplies()
+      if (res.data?.status) setSyncProgress(res.data.status)
+      startSyncPolling()
     } catch (err) {
+      setSyncing(false)
       const msg = err.response?.data?.detail || err.message || 'Sync failed. Verify Hostinger IMAP credentials.'
       setError(msg)
       toast.error(msg)
-    } finally {
-      setSyncing(false)
     }
   }
 
@@ -259,7 +319,13 @@ export default function InboxPage() {
             className="btn-primary text-xs py-2 px-4 flex items-center gap-2 font-bold shadow-md shadow-blue-500/20 disabled:opacity-50"
           >
             <RefreshCw size={13} className={syncing ? 'animate-spin' : ''} />
-            <span>{syncing ? 'Syncing Mailbox…' : 'Sync Inbox Now'}</span>
+            <span>
+              {syncing
+                ? syncProgress?.fetched > 0
+                  ? `Syncing (${syncProgress.processed || 0}/${syncProgress.fetched})…`
+                  : 'Syncing Mailbox…'
+                : 'Sync Inbox Now'}
+            </span>
           </button>
         </div>
       </div>

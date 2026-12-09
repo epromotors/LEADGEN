@@ -127,6 +127,12 @@ def parse_and_clean_csv(content: bytes) -> List[Dict[str, str]]:
             or row.get("web")
             or ""
         )
+        category = (
+            row.get("category")
+            or row.get("niche")
+            or row.get("industry")
+            or ""
+        )
 
         # Basic email validation
         if not email:
@@ -179,6 +185,8 @@ def parse_and_clean_csv(content: bytes) -> List[Dict[str, str]]:
             "website": cleaned_site,
             "is_inferred_website": is_inferred,
         }
+        if category:
+            row_data["category"] = category
         if evidence_source_url:
             row_data["email_source_url"] = evidence_source_url
 

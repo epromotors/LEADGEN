@@ -312,6 +312,117 @@ Reply: "How is this different from what my current agency does?" -> {"category":
 """
 
 
+def _ollama_base_url() -> str:
+    """Return Ollama base URL, normalizing localhost -> 127.0.0.1 to avoid Windows IPv6 2s SYN delay."""
+    url = _cfg("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
+    if "://localhost:" in url or url.endswith("://localhost"):
+        url = url.replace("://localhost", "://127.0.0.1", 1)
+    return url
+
+
+def _extract_json_object(raw_text: str) -> dict:
+    """Parse JSON from model output, stripping optional markdown code fences."""
+    cleaned = (raw_text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.I)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return json.loads(cleaned)
+
+
+def _get_groq_keys() -> list[str]:
+    """Collect configured Groq API keys in rotation priority order without exposing secrets."""
+    keys: list[str] = []
+    for var in ("GROQ_API_KEY_1", "GROQ_API_KEY_2", "GROQ_API_KEY"):
+        val = _cfg(var, "").strip()
+        if val and val not in keys:
+            keys.append(val)
+    return keys
+
+
+def _call_groq(payload: str) -> dict:
+    """Call Groq Cloud OpenAI-compatible chat completions API with key rotation."""
+    import httpx
+
+    keys = _get_groq_keys()
+    if not keys:
+        raise RuntimeError("No Groq API keys configured")
+
+    model = _cfg("GROQ_MODEL", "llama-3.3-70b-versatile").strip() or "llama-3.3-70b-versatile"
+    body = {
+        "model": model,
+        "temperature": 0,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": _SYSTEM + "\n\n" + _FEWSHOT},
+            {"role": "user", "content": payload},
+        ],
+    }
+
+    last_exc: Exception | None = None
+    with httpx.Client(timeout=25.0) as client:
+        for idx, api_key in enumerate(keys):
+            try:
+                resp = client.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                        "User-Agent": "LEADGEN-ReplyClassifier/1.0",
+                    },
+                    json=body,
+                )
+                if resp.status_code == 200:
+                    content = resp.json()["choices"][0]["message"]["content"]
+                    return _extract_json_object(content)
+                last_exc = RuntimeError(f"Groq HTTP {resp.status_code} on key slot {idx + 1}")
+                if resp.status_code in (401, 402, 429) or 500 <= resp.status_code < 600:
+                    continue
+                raise last_exc
+            except Exception as exc:
+                last_exc = exc
+                continue
+    raise last_exc or RuntimeError("Groq classification failed")
+
+
+def _call_gemini(payload: str) -> dict:
+    """Call Google Gemini generateContent API with JSON response mode."""
+    import httpx
+
+    api_key = _cfg("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise RuntimeError("No GEMINI_API_KEY configured")
+
+    model = _cfg("GEMINI_MODEL", "gemini-2.5-flash-lite").strip() or "gemini-2.5-flash-lite"
+    endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    body = {
+        "systemInstruction": {
+            "parts": [{"text": _SYSTEM + "\n\n" + _FEWSHOT}],
+        },
+        "contents": [
+            {"role": "user", "parts": [{"text": payload}]},
+        ],
+        "generationConfig": {
+            "temperature": 0,
+            "responseMimeType": "application/json",
+        },
+    }
+
+    with httpx.Client(timeout=25.0) as client:
+        resp = client.post(
+            endpoint,
+            headers={
+                "x-goog-api-key": api_key,
+                "Content-Type": "application/json",
+            },
+            json=body,
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"Gemini HTTP {resp.status_code}")
+        data = resp.json()
+        text = data["candidates"][0]["content"]["parts"][0]["text"]
+        return _extract_json_object(text)
+
+
 def _call_llm(model: str, payload: str) -> dict:
     """Local Ollama call (stdlib only, no extra pip packages)."""
     import urllib.request
@@ -319,13 +430,13 @@ def _call_llm(model: str, payload: str) -> dict:
         "model": model,
         "stream": False,
         "format": "json",                      # forces valid JSON output
-        "options": {"temperature": 0, "num_ctx": 4096},
+        "options": {"temperature": 0, "num_ctx": 1536},
         "messages": [
             {"role": "system", "content": _SYSTEM + "\n\n" + _FEWSHOT},
             {"role": "user", "content": payload},
         ],
     }).encode()
-    req = urllib.request.Request(f'{_cfg("OLLAMA_URL", "http://localhost:11434")}/api/chat', data=body,
+    req = urllib.request.Request(f"{_ollama_base_url()}/api/chat", data=body,
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=90) as r:
         text = json.loads(r.read())["message"]["content"]
@@ -357,6 +468,28 @@ def llm_classify(new_text: str, subject: str, ctx: dict) -> Optional[Classificat
         f"Reply subject: {subject}\n"
         f"--- PROSPECT'S NEW MESSAGE ---\n{new_text[:3000]}"
     )
+
+    provider_pref = _cfg("REPLY_LLM_PROVIDER", "auto").strip().lower() or "auto"
+    groq_ready = bool(_get_groq_keys())
+    gemini_ready = bool(_cfg("GEMINI_API_KEY", "").strip())
+
+    # 1. Cloud AI (Groq -> Gemini) when configured and allowed
+    if provider_pref in ("auto", "groq") and groq_ready:
+        try:
+            return _parse_llm(_call_groq(payload), "llm_groq")
+        except Exception as exc:
+            log.warning("Groq cloud classification failed (%s); trying next provider", exc)
+
+    if provider_pref in ("auto", "gemini") and gemini_ready:
+        try:
+            return _parse_llm(_call_gemini(payload), "llm_gemini")
+        except Exception as exc:
+            log.warning("Gemini cloud classification failed (%s); trying next provider", exc)
+
+    if provider_pref in ("groq", "gemini"):
+        return None
+
+    # 2. Local Ollama fallback (or explicit REPLY_LLM_PROVIDER=ollama)
     try:
         res = _parse_llm(_call_llm(_cfg("REPLY_LLM_FAST_MODEL", "qwen2.5:3b"), payload), "llm_fast")
     except Exception as exc:  # Ollama not running, model missing, bad JSON ...

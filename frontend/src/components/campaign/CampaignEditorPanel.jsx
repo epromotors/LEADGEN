@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react'
+import React, { useState, useEffect, useMemo, useRef } from 'react'
 import {
   Plus, X, Eye, Sparkles, Filter, Users, ShieldCheck,
   ShieldAlert, AlertTriangle, CheckCircle2, ChevronRight,
@@ -10,6 +10,9 @@ import {
   previewCampaignEmail,
   checkCampaignAudience,
   refreshCampaignAudit,
+  bulkCheckEmails,
+  bulkPromoteLeads,
+  promoteLeadToSendable,
 } from '../../api/client'
 
 const PUBLIC_EMAIL_DOMAINS = new Set([
@@ -256,7 +259,7 @@ function evaluateEligibility(lead, campaignType, backendDetail = null) {
     }
   }
 
-  if (assoc !== 'matched' && assoc !== 'approved') {
+  if (assoc !== 'matched' && assoc !== 'approved' && !isPublicProvider) {
     return {
       eligible: false,
       reason: `Association is ${assoc} (matched/approved required)`,
@@ -322,6 +325,7 @@ export default function CampaignEditorPanel({
   segments = {},
   onClose,
   onCreate,
+  onLeadsUpdated,
 }) {
   const segmentKeys = Object.keys(segments)
   const defaultSegment = segmentKeys[0] || 'generic_first_contact'
@@ -336,16 +340,28 @@ export default function CampaignEditorPanel({
   const [quickNum, setQuickNum] = useState('')
   const [saving, setSaving] = useState(false)
   const [backendAudience, setBackendAudience] = useState(null)
+  const [audienceLoading, setAudienceLoading] = useState(false)
+  const [audienceError, setAudienceError] = useState(null)
+  const [visibleLimit, setVisibleLimit] = useState(100)
   const [previewLead, setPreviewLead] = useState(null)
   const [previewData, setPreviewData] = useState(null)
   const [loadingPreview, setLoadingPreview] = useState(false)
   const [activePreviewTab, setActivePreviewTab] = useState('html')
   const [refreshingLeads, setRefreshingLeads] = useState(new Set())
+  const [verifyingBatch, setVerifyingBatch] = useState(false)
   const [refreshTrigger, setRefreshTrigger] = useState(0)
+  const refreshTimerRef = useRef(null)
+
+  useEffect(() => {
+    return () => {
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current)
+    }
+  }, [])
 
   // When segment changes, sync template defaults
   const handleSegmentChange = (segId) => {
     setSelectedSegment(segId)
+    setVisibleLimit(100)
     const seg = segments[segId]
     if (seg) {
       setSubjectTemplate(seg.subject || seg.default_subject || '')
@@ -357,7 +373,13 @@ export default function CampaignEditorPanel({
   useEffect(() => {
     let active = true
     async function loadAudience() {
-      if (!leads.length) return
+      if (!leads.length) {
+        setBackendAudience(null)
+        setAudienceLoading(false)
+        return
+      }
+      setAudienceLoading(true)
+      setAudienceError(null)
       try {
         const res = await checkCampaignAudience({
           lead_ids: leads.map(l => l.id),
@@ -366,8 +388,12 @@ export default function CampaignEditorPanel({
         if (active && res.data) {
           setBackendAudience(res.data)
         }
-      } catch {
-        // client-side evaluation fallback
+      } catch (err) {
+        if (active) {
+          setAudienceError(err.response?.data?.detail || 'Could not verify backend audience eligibility')
+        }
+      } finally {
+        if (active) setAudienceLoading(false)
       }
     }
     loadAudience()
@@ -379,10 +405,11 @@ export default function CampaignEditorPanel({
     try {
       await refreshCampaignAudit(leadId)
       toast.success(`Audit refresh initiated for ${businessName || 'lead'}`)
-      setTimeout(() => setRefreshTrigger(t => t + 1), 1000)
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current)
+      refreshTimerRef.current = setTimeout(() => setRefreshTrigger(t => t + 1), 1500)
     } catch (err) {
       const detail = err.response?.data?.detail || err.message || 'Refresh failed'
-      toast.error(detail)
+      toast.error(typeof detail === 'string' ? detail : (detail?.message || 'Refresh failed'))
     } finally {
       setRefreshingLeads(prev => {
         const next = new Set(prev)
@@ -406,6 +433,31 @@ export default function CampaignEditorPanel({
     return leads.filter(l => eligibilityMap.get(l.id)?.eligible)
   }, [leads, eligibilityMap])
 
+  const freshEligibleLeads = useMemo(() => {
+    return eligibleLeads.filter(
+      l => !l.last_emailed_at && (l.sequence_touch_count || 0) === 0 && !['emailed', 'replied', 'converted'].includes(l.status)
+    )
+  }, [eligibleLeads])
+
+  // Auto-prune selected leads whenever authoritative eligibility updates (prevents stale 400 errors)
+  useEffect(() => {
+    if (audienceLoading) return
+    const eligibleSet = new Set(eligibleLeads.map(l => l.id))
+    setSelectedLeadIds(prev => {
+      const next = prev.filter(id => eligibleSet.has(id))
+      if (next.length !== prev.length) {
+        const removed = prev.length - next.length
+        toast(`Removed ${removed} lead(s) not eligible for '${selectedSegment.replace(/_/g, ' ')}'`, { icon: 'ℹ️' })
+      }
+      return next.length === prev.length ? prev : next
+    })
+  }, [eligibleLeads, audienceLoading, selectedSegment])
+
+  // Reset rendered window on filter/search change
+  useEffect(() => {
+    setVisibleLimit(100)
+  }, [leadFilter, leadSearch])
+
   const auditNeededLeads = useMemo(() => {
     return leads.filter(l => {
       const el = eligibilityMap.get(l.id)
@@ -420,10 +472,113 @@ export default function CampaignEditorPanel({
     })
   }, [leads, eligibilityMap])
 
+  const { publicProviderExcludedLeads, unverifiedAssocExcludedLeads, pendingVerifyExcludedLeads } = useMemo(() => {
+    const pub = []
+    const assoc = []
+    const pending = []
+    leads.forEach(l => {
+      const el = eligibilityMap.get(l.id)
+      if (!el || el.eligible || !l.email) return
+      const bDetail = backendAudience?.lead_details?.[String(l.id)]
+      const sendCls = (bDetail?.sendability_classification || '').toLowerCase()
+      const siteCls = (bDetail?.website_classification || '').toLowerCase()
+      const reason = (el.reason || '').toLowerCase()
+      // Only include website-compatible leads for this segment when site_cls is known
+      const siteOk =
+        !bDetail ||
+        (selectedSegment === 'no_website_design'
+          ? siteCls === 'no_website'
+          : true)
+      if (!siteOk) return
+
+      const dom = extractDomain(l.email)
+      const isPub = PUBLIC_EMAIL_DOMAINS.has(dom)
+      if (sendCls === 'pending_verification' || (!bDetail && (l.email_verification_status || 'unverified') !== 'valid')) {
+        pending.push(l)
+      } else if (!l.is_quarantined && (sendCls === 'unverified_association' || reason.includes('public_provider_demo') || reason.includes('association'))) {
+        if (isPub) pub.push(l)
+        else assoc.push(l)
+      }
+    })
+    return {
+      publicProviderExcludedLeads: pub,
+      unverifiedAssocExcludedLeads: assoc,
+      pendingVerifyExcludedLeads: pending,
+    }
+  }, [leads, eligibilityMap, backendAudience, selectedSegment])
+
+  const handleBulkVerifyPending = async (targetLeads) => {
+    if (!targetLeads.length || verifyingBatch) return
+    setVerifyingBatch(true)
+    const t = toast.loading(`Verifying ${targetLeads.length} pending email(s)…`)
+    try {
+      const res = await bulkCheckEmails({ lead_ids: targetLeads.map(l => l.id) })
+      const { valid_count = 0, failed_count = 0 } = res.data || {}
+      toast.success(`Verified ${targetLeads.length}: ${valid_count} deliverable, ${failed_count} failed MX.`, { id: t })
+      if (onLeadsUpdated) await onLeadsUpdated()
+      setRefreshTrigger(v => v + 1)
+    } catch (err) {
+      toast.error(err.response?.data?.detail || 'Email verification failed', { id: t })
+    } finally {
+      setVerifyingBatch(false)
+    }
+  }
+
+  const handleBulkApproveReady = async (targetLeads, label) => {
+    if (!targetLeads.length || verifyingBatch) return
+    setVerifyingBatch(true)
+    const t = toast.loading(`Approving ${targetLeads.length} ${label} lead(s) as Ready to Send…`)
+    try {
+      const res = await bulkPromoteLeads({
+        lead_ids: targetLeads.map(l => l.id),
+        reason: `Operator approved ${label} emails from Campaign Editor`,
+      })
+      const { promoted_count = 0, failed_count = 0 } = res.data || {}
+      toast.success(
+        `Approved ${promoted_count} lead(s) — now eligible for this campaign!${failed_count ? ` (${failed_count} failed/held)` : ''}`,
+        { id: t, duration: 5000 }
+      )
+      if (onLeadsUpdated) await onLeadsUpdated()
+      setRefreshTrigger(v => v + 1)
+    } catch (err) {
+      toast.error(err.response?.data?.detail || 'Bulk approval failed', { id: t })
+    } finally {
+      setVerifyingBatch(false)
+    }
+  }
+
+  const handleVerifyOrApproveSingle = async (lead) => {
+    setRefreshingLeads(prev => new Set([...prev, lead.id]))
+    try {
+      const res = await promoteLeadToSendable(lead.id, {
+        reason: 'Operator verified & approved lead from Campaign Editor',
+      })
+      if (res.data?.outcome === 'promoted') {
+        toast.success(`${lead.email} verified & approved for campaigns!`)
+      } else {
+        toast.error(res.data?.reason || 'Verification failed')
+      }
+      if (onLeadsUpdated) await onLeadsUpdated()
+      setRefreshTrigger(v => v + 1)
+    } catch (err) {
+      toast.error(err.response?.data?.detail || 'Action failed')
+    } finally {
+      setRefreshingLeads(prev => {
+        const next = new Set(prev)
+        next.delete(lead.id)
+        return next
+      })
+    }
+  }
+
   const displayedLeads = useMemo(() => {
     return leads.filter(l => {
       const el = eligibilityMap.get(l.id)
       if (leadFilter === 'eligible' && !el?.eligible) return false
+      if (leadFilter === 'fresh_eligible') {
+        const isFresh = !l.last_emailed_at && (l.sequence_touch_count || 0) === 0 && !['emailed', 'replied', 'converted'].includes(l.status)
+        if (!el?.eligible || !isFresh) return false
+      }
       if (leadFilter === 'audit_needed' && el?.badge !== 'Audit Required') return false
       if (leadFilter === 'stale_audit' && el?.badge !== 'Audit Stale') return false
       if (leadFilter === 'demo_eligible' && el?.badge !== '✦ Demo Ready') return false
@@ -451,8 +606,18 @@ export default function CampaignEditorPanel({
     setSelectedLeadIds(eligibleLeads.map(l => l.id))
   }
 
+  const selectAllFreshEligible = () => {
+    setSelectedLeadIds(freshEligibleLeads.map(l => l.id))
+  }
+
   const selectQuickEligible = (num) => {
-    const slice = eligibleLeads.slice(0, num).map(l => l.id)
+    // Prioritize fresh (never emailed) eligible leads first
+    const freshSet = new Set(freshEligibleLeads.map(l => l.id))
+    const prioritized = [
+      ...freshEligibleLeads,
+      ...eligibleLeads.filter(l => !freshSet.has(l.id)),
+    ]
+    const slice = prioritized.slice(0, num).map(l => l.id)
     setSelectedLeadIds(slice)
   }
 
@@ -509,8 +674,9 @@ export default function CampaignEditorPanel({
       toast.success(`Campaign "${name}" created with ${selectedLeadIds.length} leads!`)
       if (onCreate) onCreate()
     } catch (err) {
-      const detail = err.response?.data?.detail || err.message || 'Creation failed'
-      toast.error(detail)
+      const detail = err.response?.data?.detail
+      const msg = typeof detail === 'string' ? detail : (detail?.message || err.message || 'Creation failed')
+      toast.error(msg)
     } finally {
       setSaving(false)
     }
@@ -567,11 +733,10 @@ export default function CampaignEditorPanel({
                     key={id}
                     type="button"
                     onClick={() => handleSegmentChange(id)}
-                    className={`w-full text-left p-2.5 rounded-lg border text-xs transition-all ${
-                      selectedSegment === id
-                        ? 'bg-blue-600/20 border-blue-500/50 text-blue-200 shadow-sm'
-                        : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
-                    }`}
+                    className={`w-full text-left p-2.5 rounded-lg border text-xs transition-all ${selectedSegment === id
+                      ? 'bg-blue-600/20 border-blue-500/50 text-blue-200 shadow-sm'
+                      : 'bg-slate-900/60 border-slate-800 text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
+                      }`}
                   >
                     <div className="font-semibold text-slate-200">{seg.name || id}</div>
                     <div className="text-[11px] text-slate-400 truncate mt-0.5">{seg.description}</div>
@@ -587,9 +752,16 @@ export default function CampaignEditorPanel({
 
             {/* Audience Eligibility Breakdown Card */}
             <div className="p-3.5 bg-slate-900/80 border border-slate-800 rounded-xl space-y-2">
-              <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider block">
-                Audience Eligibility Breakdown
-              </span>
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-bold text-slate-400 uppercase tracking-wider">
+                  Audience Eligibility Breakdown
+                </span>
+                {audienceLoading && (
+                  <span className="text-[10px] text-blue-400 flex items-center gap-1">
+                    <RefreshCw size={10} className="animate-spin" /> Checking…
+                  </span>
+                )}
+              </div>
               <div className="grid grid-cols-2 gap-2 text-xs">
                 <div className="p-2 bg-slate-950/60 rounded border border-slate-800">
                   <div className="text-slate-400 text-[10px]">Total Available</div>
@@ -597,13 +769,87 @@ export default function CampaignEditorPanel({
                 </div>
                 <div className="p-2 bg-emerald-950/20 rounded border border-emerald-800/40">
                   <div className="text-emerald-400 text-[10px]">Segment Ready</div>
-                  <div className="text-base font-bold text-emerald-300">{eligibleLeads.length}</div>
+                  <div className="text-base font-bold text-emerald-300">
+                    {audienceLoading ? '…' : eligibleLeads.length}
+                  </div>
                 </div>
               </div>
+              {audienceError && (
+                <div className="text-[11px] text-rose-400 flex items-center gap-1.5">
+                  <AlertTriangle size={12} className="shrink-0" />
+                  <span>{audienceError}</span>
+                </div>
+              )}
+              {backendAudience && !audienceLoading && (
+                <div className="space-y-1 pt-1 text-[11px] text-slate-400">
+                  {backendAudience.pending_verification > 0 && (
+                    <div className="flex justify-between"><span>Pending email verify:</span><strong className="text-amber-300">{backendAudience.pending_verification}</strong></div>
+                  )}
+                  {backendAudience.association_review_required > 0 && (
+                    <div className="flex justify-between"><span>Association review needed:</span><strong className="text-orange-300">{backendAudience.association_review_required}</strong></div>
+                  )}
+                  {backendAudience.quarantined_or_excluded > 0 && (
+                    <div className="flex justify-between"><span>Quarantined / invalid:</span><strong className="text-rose-300">{backendAudience.quarantined_or_excluded + (backendAudience.invalid_or_disposable || 0)}</strong></div>
+                  )}
+                  {backendAudience.requiring_audit > 0 && (
+                    <div className="flex justify-between"><span>Needs website audit:</span><strong className="text-amber-300">{backendAudience.requiring_audit}</strong></div>
+                  )}
+                  {backendAudience.stale_audits > 0 && (
+                    <div className="flex justify-between"><span>Stale audits (&gt;14d):</span><strong className="text-orange-300">{backendAudience.stale_audits}</strong></div>
+                  )}
+                  {backendAudience.segment_mismatched > 0 && (
+                    <div className="flex justify-between"><span>Other segment / no gaps:</span><strong className="text-slate-300">{backendAudience.segment_mismatched}</strong></div>
+                  )}
+                  {backendAudience.on_cooldown > 0 && (
+                    <div className="flex justify-between"><span>7-day cooldown:</span><strong className="text-rose-300">{backendAudience.on_cooldown}</strong></div>
+                  )}
+                </div>
+              )}
               {auditNeededLeads.length > 0 && curSegment.requires_audit && (
                 <div className="text-[11px] text-amber-400/90 flex items-center gap-1.5">
                   <AlertCircle size={12} className="shrink-0" />
                   <span>{auditNeededLeads.length} leads require audit completion first</span>
+                </div>
+              )}
+              {(publicProviderExcludedLeads.length > 0 || unverifiedAssocExcludedLeads.length > 0 || pendingVerifyExcludedLeads.length > 0) && !audienceLoading && (
+                <div className="pt-2 border-t border-slate-800 space-y-1.5">
+                  <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                    Quick Unblock Actions
+                  </p>
+                  {publicProviderExcludedLeads.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={verifyingBatch}
+                      onClick={() => handleBulkApproveReady(publicProviderExcludedLeads, 'public-provider')}
+                      className="w-full py-1.5 px-2.5 rounded text-[11px] font-semibold bg-emerald-700/80 hover:bg-emerald-600 text-white border border-emerald-600/60 flex items-center justify-center gap-1.5 disabled:opacity-50"
+                      title="Public-provider emails with valid MX will be marked Approved & Ready to Send"
+                    >
+                      <CheckCircle2 size={12} />
+                      Approve Public-Provider ({publicProviderExcludedLeads.length})
+                    </button>
+                  )}
+                  {unverifiedAssocExcludedLeads.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={verifyingBatch}
+                      onClick={() => handleBulkApproveReady(unverifiedAssocExcludedLeads, 'unverified-association')}
+                      className="w-full py-1.5 px-2.5 rounded text-[11px] font-semibold bg-amber-700/80 hover:bg-amber-600 text-white border border-amber-600/60 flex items-center justify-center gap-1.5 disabled:opacity-50"
+                    >
+                      <ShieldCheck size={12} />
+                      Approve Associations ({unverifiedAssocExcludedLeads.length})
+                    </button>
+                  )}
+                  {pendingVerifyExcludedLeads.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={verifyingBatch}
+                      onClick={() => handleBulkVerifyPending(pendingVerifyExcludedLeads)}
+                      className="w-full py-1.5 px-2.5 rounded text-[11px] font-semibold bg-sky-700/80 hover:bg-sky-600 text-white border border-sky-600/60 flex items-center justify-center gap-1.5 disabled:opacity-50"
+                    >
+                      <RefreshCw size={12} className={verifyingBatch ? 'animate-spin' : ''} />
+                      Verify Pending Emails ({pendingVerifyExcludedLeads.length})
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -690,18 +936,27 @@ export default function CampaignEditorPanel({
               <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">Quick:</span>
               <button
                 type="button"
+                onClick={selectAllFreshEligible}
+                disabled={audienceLoading || freshEligibleLeads.length === 0}
+                className="text-xs px-2.5 py-1 rounded-md font-semibold bg-teal-500/15 border border-teal-500/30 text-teal-300 hover:bg-teal-500/25 transition-colors disabled:opacity-40"
+                title="Select only eligible leads that have never been emailed"
+              >
+                All Fresh ({freshEligibleLeads.length})
+              </button>
+              <button
+                type="button"
                 onClick={selectAllEligible}
-                disabled={eligibleLeads.length === 0}
+                disabled={audienceLoading || eligibleLeads.length === 0}
                 className="text-xs px-2.5 py-1 rounded-md font-semibold bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/25 transition-colors disabled:opacity-40"
               >
                 All Eligible ({eligibleLeads.length})
               </button>
-              {[25, 50, 100].map(n => (
+              {[25, 50, 100, 200].map(n => (
                 <button
                   key={n}
                   type="button"
                   onClick={() => selectQuickEligible(n)}
-                  disabled={eligibleLeads.length < 1}
+                  disabled={audienceLoading || eligibleLeads.length < 1}
                   className="text-xs px-2 py-1 rounded-md font-semibold bg-blue-500/15 border border-blue-500/30 text-blue-300 hover:bg-blue-500/25 transition-colors disabled:opacity-40"
                 >
                   Top {n}
@@ -724,6 +979,7 @@ export default function CampaignEditorPanel({
             <div className="flex items-center gap-1.5 flex-wrap">
               {[
                 { id: 'all', label: `All (${leads.length})` },
+                { id: 'fresh_eligible', label: `Fresh (${freshEligibleLeads.length})`, color: 'text-teal-400' },
                 { id: 'eligible', label: `Eligible (${eligibleLeads.length})`, color: 'text-emerald-400' },
                 { id: 'audit_needed', label: `Needs Audit (${auditNeededLeads.length})`, color: 'text-amber-400' },
                 ...(staleAuditLeads.length > 0 ? [{ id: 'stale_audit', label: `Stale Audits (${staleAuditLeads.length})`, color: 'text-orange-400' }] : []),
@@ -733,11 +989,10 @@ export default function CampaignEditorPanel({
                   key={f.id}
                   type="button"
                   onClick={() => setLeadFilter(f.id)}
-                  className={`text-xs px-2.5 py-1 rounded-md font-medium transition-colors ${
-                    leadFilter === f.id
-                      ? 'bg-blue-600/20 text-blue-300 border border-blue-500/40'
-                      : 'text-slate-400 hover:text-slate-200 border border-transparent'
-                  } ${f.color || ''}`}
+                  className={`text-xs px-2.5 py-1 rounded-md font-medium transition-colors ${leadFilter === f.id
+                    ? 'bg-blue-600/20 text-blue-300 border border-blue-500/40'
+                    : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                    } ${f.color || ''}`}
                 >
                   {f.label}
                 </button>
@@ -760,75 +1015,99 @@ export default function CampaignEditorPanel({
                 No leads match the current filter or search criteria.
               </div>
             ) : (
-              displayedLeads.map(l => {
-                const el = eligibilityMap.get(l.id)
-                const isSelected = selectedLeadIds.includes(l.id)
-                const isEligible = el?.eligible
+              <>
+                {displayedLeads.slice(0, visibleLimit).map(l => {
+                  const el = eligibilityMap.get(l.id)
+                  const isSelected = selectedLeadIds.includes(l.id)
+                  const isEligible = el?.eligible
 
-                return (
-                  <div
-                    key={l.id}
-                    className={`p-2.5 px-3 flex items-center justify-between gap-3 text-xs transition-colors ${
-                      isSelected ? 'bg-blue-950/20' : 'hover:bg-slate-900/40'
-                    } ${!isEligible ? 'opacity-70' : ''}`}
-                  >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <input
-                        type="checkbox"
-                        checked={isSelected}
-                        disabled={!isEligible}
-                        onChange={() => toggleLead(l.id)}
-                        className="rounded border-slate-700 text-blue-600 focus:ring-0 focus:ring-offset-0 disabled:opacity-40"
-                      />
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="font-semibold text-slate-200 truncate">{l.business_name}</span>
-                          <span
-                            className="text-[10px] font-bold px-1.5 py-0.2 rounded border"
-                            style={{
-                              backgroundColor: `${el?.color}18`,
-                              color: el?.color,
-                              borderColor: `${el?.color}35`,
-                            }}
-                          >
-                            {el?.badge}
-                          </span>
-                        </div>
-                        <div className="text-[11px] text-slate-400 flex items-center gap-2 mt-0.5 truncate">
-                          <span>{l.email || 'No Email'}</span>
-                          {l.website && <span className="text-slate-500">· {l.website}</span>}
-                          {!isEligible && el?.reason && (
-                            <span className="text-rose-400/90 text-[10px]">({el.reason})</span>
-                          )}
+                  return (
+                    <div
+                      key={l.id}
+                      className={`p-2.5 px-3 flex items-center justify-between gap-3 text-xs transition-colors ${isSelected ? 'bg-blue-950/20' : 'hover:bg-slate-900/40'
+                        } ${!isEligible ? 'opacity-70' : ''}`}
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          disabled={!isEligible || audienceLoading}
+                          onChange={() => toggleLead(l.id)}
+                          className="rounded border-slate-700 text-blue-600 focus:ring-0 focus:ring-offset-0 disabled:opacity-40"
+                        />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="font-semibold text-slate-200 truncate">{l.business_name}</span>
+                            <span
+                              className="text-[10px] font-bold px-1.5 py-0.2 rounded border"
+                              style={{
+                                backgroundColor: `${el?.color}18`,
+                                color: el?.color,
+                                borderColor: `${el?.color}35`,
+                              }}
+                            >
+                              {el?.badge}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-400 flex items-center gap-2 mt-0.5 truncate">
+                            <span>{l.email || 'No Email'}</span>
+                            {l.website && <span className="text-slate-500">· {l.website}</span>}
+                            {!isEligible && el?.reason && (
+                              <span className="text-rose-400/90 text-[10px]">({el.reason})</span>
+                            )}
+                          </div>
                         </div>
                       </div>
-                    </div>
 
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      {(el?.badge === 'Audit Stale' || el?.auditFreshness === 'stale') && (
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {!isEligible && l.email && (el?.badge === 'Pending Verify' || el?.reason?.toLowerCase().includes('association') || el?.reason?.toLowerCase().includes('public_provider_demo')) && (
+                          <button
+                            type="button"
+                            disabled={refreshingLeads.has(l.id)}
+                            onClick={() => handleVerifyOrApproveSingle(l)}
+                            className="text-xs text-emerald-300 hover:text-emerald-200 font-medium px-2 py-1 rounded bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 shrink-0 flex items-center gap-1 disabled:opacity-50"
+                            title="Verify email MX & approve association for campaign"
+                          >
+                            <ShieldCheck size={11} className={refreshingLeads.has(l.id) ? "animate-spin" : ""} />
+                            {refreshingLeads.has(l.id) ? "Verifying…" : "Verify & Ready"}
+                          </button>
+                        )}
+                        {l.website && (el?.badge === 'Audit Stale' || el?.badge === 'Audit Required' || el?.auditFreshness === 'stale') && (
+                          <button
+                            type="button"
+                            disabled={refreshingLeads.has(l.id)}
+                            onClick={() => handleRefreshAudit(l.id, l.business_name)}
+                            className="text-xs text-orange-400 hover:text-orange-300 font-medium px-2 py-1 rounded bg-orange-500/10 hover:bg-orange-500/20 border border-orange-500/20 shrink-0 flex items-center gap-1 disabled:opacity-50"
+                            title={el?.badge === 'Audit Required' ? 'Run website audit for this lead' : 'Trigger bounded audit refresh'}
+                          >
+                            <RefreshCw size={11} className={refreshingLeads.has(l.id) ? "animate-spin" : ""} />
+                            {refreshingLeads.has(l.id) ? "Queuing…" : (el?.badge === 'Audit Required' ? "Run Audit" : "Refresh Audit")}
+                          </button>
+                        )}
                         <button
                           type="button"
-                          disabled={refreshingLeads.has(l.id)}
-                          onClick={() => handleRefreshAudit(l.id, l.business_name)}
-                          className="text-xs text-orange-400 hover:text-orange-300 font-medium px-2 py-1 rounded bg-orange-500/10 hover:bg-orange-500/20 border border-orange-500/20 shrink-0 flex items-center gap-1 disabled:opacity-50"
-                          title="Trigger bounded audit refresh"
+                          onClick={() => handleOpenPreview(l)}
+                          className="text-xs text-blue-400 hover:text-blue-300 font-medium px-2 py-1 rounded bg-blue-500/10 hover:bg-blue-500/20 border border-blue-500/20 shrink-0"
                         >
-                          <RefreshCw size={11} className={refreshingLeads.has(l.id) ? "animate-spin" : ""} />
-                          {refreshingLeads.has(l.id) ? "Refreshing…" : "Refresh Audit"}
+                          <Eye size={12} className="inline mr-1" />
+                          Preview
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => handleOpenPreview(l)}
-                        className="text-xs text-blue-400 hover:text-blue-300 font-medium px-2 py-1 rounded bg-blue-500/10 hover:bg-blue-500/20 border border-blue-500/20 shrink-0"
-                      >
-                        <Eye size={12} className="inline mr-1" />
-                        Preview
-                      </button>
+                      </div>
                     </div>
+                  )
+                })}
+                {displayedLeads.length > visibleLimit && (
+                  <div className="p-3 text-center">
+                    <button
+                      type="button"
+                      onClick={() => setVisibleLimit(v => v + 100)}
+                      className="btn-secondary text-xs py-1.5 px-4"
+                    >
+                      Show 100 more ({displayedLeads.length - visibleLimit} remaining)
+                    </button>
                   </div>
-                )
-              })
+                )}
+              </>
             )}
           </div>
         </div>
@@ -849,7 +1128,7 @@ export default function CampaignEditorPanel({
             </button>
             <button
               type="submit"
-              disabled={saving || selectedLeadIds.length === 0}
+              disabled={saving || audienceLoading || selectedLeadIds.length === 0}
               className="btn-primary text-xs py-2 px-5 font-semibold"
             >
               {saving ? (
@@ -904,22 +1183,20 @@ export default function CampaignEditorPanel({
                   <button
                     type="button"
                     onClick={() => setActivePreviewTab('html')}
-                    className={`text-xs px-3 py-1 rounded font-medium ${
-                      activePreviewTab === 'html'
-                        ? 'bg-blue-600/20 text-blue-300 border border-blue-500/40'
-                        : 'text-slate-400'
-                    }`}
+                    className={`text-xs px-3 py-1 rounded font-medium ${activePreviewTab === 'html'
+                      ? 'bg-blue-600/20 text-blue-300 border border-blue-500/40'
+                      : 'text-slate-400'
+                      }`}
                   >
                     HTML Body
                   </button>
                   <button
                     type="button"
                     onClick={() => setActivePreviewTab('plain')}
-                    className={`text-xs px-3 py-1 rounded font-medium ${
-                      activePreviewTab === 'plain'
-                        ? 'bg-blue-600/20 text-blue-300 border border-blue-500/40'
-                        : 'text-slate-400'
-                    }`}
+                    className={`text-xs px-3 py-1 rounded font-medium ${activePreviewTab === 'plain'
+                      ? 'bg-blue-600/20 text-blue-300 border border-blue-500/40'
+                      : 'text-slate-400'
+                      }`}
                   >
                     Plain Text
                   </button>

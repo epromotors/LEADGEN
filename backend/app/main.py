@@ -16,7 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
 from app.database import create_tables, verify_runtime_database_role
-from app.logger import setup_logging          # ← IST rotating file logger
+from app.logger import setup_logging, shutdown_logging          # ← IST rotating file logger
 from app.routers import auth, leads, audits, campaigns, activity, replies, email_review, proposals, gsc, ai_search, email_verification, api_usage
 
 # ── Logging must be configured FIRST, before anything writes a log line ───────
@@ -76,6 +76,7 @@ async def lifespan(app: FastAPI):
 
     await scheduler.stop()
     logger.info("LeadGen OS shutting down.")
+    shutdown_logging()
 
 
 app = FastAPI(
@@ -101,22 +102,41 @@ app.add_middleware(
 
 
 # ── Request / Response Logger Middleware ──────────────────────────────────────
+_QUIET_POLL_EXACT_PATHS = frozenset({
+    "/", "/health", "/favicon.ico",
+    "/campaigns/", "/campaigns/sender-status", "/campaigns/segments",
+    "/audits/stats", "/audits/batch-status",
+    "/leads/discovery/jobs",
+    "/email-verify/progress", "/email-verify/stats",
+    "/activity/", "/activity/metrics",
+    "/replies/stats", "/email-review/stats",
+})
+
+
 @app.middleware("http")
 async def _log_requests(request: Request, call_next):
-    """Log every API request with method, path, status, and elapsed time (IST)."""
+    """Log API requests while skipping fast 2xx polling noise so logs stay compact."""
     start = time.perf_counter()
     response = await call_next(request)
     elapsed_ms = (time.perf_counter() - start) * 1000
 
-    # Skip noisy health-check and static asset paths
-    skip_paths = {"/", "/health", "/favicon.ico"}
-    if request.url.path not in skip_paths:
+    path = request.url.path
+    is_quiet_poll = (
+        request.method == "GET"
+        and response.status_code < 400
+        and elapsed_ms < 1500
+        and (
+            path in _QUIET_POLL_EXACT_PATHS
+            or path.startswith("/leads/discovery/jobs/")
+        )
+    )
+    if not is_quiet_poll:
         level = logging.WARNING if response.status_code >= 400 else logging.INFO
         logger.log(
             level,
             "HTTP %s %s -> %d  (%.0fms)",
             request.method,
-            request.url.path,
+            path,
             response.status_code,
             elapsed_ms,
         )

@@ -20,10 +20,10 @@ from typing import Any, Optional, List
 from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, or_, and_, update
+from sqlalchemy import select, func, or_, and_, update, delete
 
 from app.database import get_db, AsyncSessionLocal
-from app.models import Lead, ActivityLog, EmailCorrection, EmailAssociationStatus
+from app.models import Lead, LeadStatus, Audit, ActivityLog, EmailCorrection, EmailAssociationStatus
 from app.services.email_verifier_service import email_verifier, VerificationResult
 from app.services.lead_discovery_service import LeadDiscoveryService, clean_website, extract_domain_from_url
 from app.services.campaign_eligibility_service import (
@@ -104,6 +104,30 @@ class LegacyQuarantineReverifyRequest(BaseModel):
     dry_run: bool = Field(True, description="If True, simulate action without committing changes to database")
 
 
+class BulkCheckRequest(BaseModel):
+    lead_ids: List[str] = Field(..., min_length=1, max_length=500, description="Selected lead UUIDs to verify synchronously")
+
+
+async def _verify_leads_concurrently(
+    leads: List[Lead],
+    max_concurrency: int = 15,
+) -> dict[uuid.UUID, VerificationResult]:
+    """Run non-SMTP email syntax and DNS/MX verification concurrently across a bounded batch."""
+    sem = asyncio.Semaphore(max_concurrency)
+
+    async def _check(lead: Lead) -> tuple[uuid.UUID, VerificationResult]:
+        async with sem:
+            res = await email_verifier.verify_email(
+                email=lead.email,
+                smtp_probe_enabled=False,
+                catch_all_probe_enabled=False,
+            )
+            return lead.id, res
+
+    pairs = await asyncio.gather(*(_check(l) for l in leads if l.email))
+    return dict(pairs)
+
+
 @router.post("/single", summary="Verify single email address in real time")
 async def verify_single_email(payload: SingleVerifyRequest) -> dict[str, Any]:
     """
@@ -116,6 +140,134 @@ async def verify_single_email(payload: SingleVerifyRequest) -> dict[str, Any]:
         catch_all_probe_enabled=payload.catch_all_probe_enabled,
     )
     return res.to_dict()
+
+
+def _domains_match(email_domain: str, site_domain: str) -> bool:
+    if not email_domain or not site_domain:
+        return False
+    return (
+        email_domain == site_domain
+        or email_domain.endswith("." + site_domain)
+        or site_domain.endswith("." + email_domain)
+    )
+
+
+def _apply_verification_and_quarantine(
+    lead: Lead,
+    result,
+    *,
+    allow_domain_revalidated_clear: bool = False,
+) -> str:
+    """
+    Centralized verification & simplified outreach routing state machine:
+    1. Suppressed / hard-safety (.gov, bounce, complaint) / directory-platform / failed MX -> quarantined.
+    2. Valid free/public email provider -> valid to send (approved).
+    3. Valid same-domain email -> valid to send (matched).
+    4. Valid different-domain email on a lead with a website -> remove website data from lead
+       and approve email for no_website_design outreach.
+    5. Valid email on a lead with no website -> valid to send (approved).
+    Returns routing outcome tag for audit-cleanup & reporting.
+    """
+    lead.email_verification_status = result.status
+    lead.email_verification_details = result.to_dict()
+    lead.email_verified_at = datetime.datetime.now(datetime.timezone.utc)
+
+    if not result.is_sendable:
+        lead.is_quarantined = True
+        lead.quarantine_reason = result.exclusion_reason or f"Email verification failed: {result.status}"
+        return "invalid_mx"
+
+    if getattr(lead, "is_suppressed", False) is True:
+        lead.is_quarantined = True
+        lead.quarantine_reason = getattr(lead, "suppression_reason", None) or "Email is globally suppressed"
+        return "suppressed"
+
+    if is_directory_or_platform_email(lead.email):
+        lead.is_quarantined = True
+        lead.quarantine_reason = "Directory platform email requires independent business association review"
+        return "directory"
+
+    email_domain = extract_email_domain(lead.email)
+    if getattr(lead, "is_quarantined", False):
+        q_reason = (getattr(lead, "quarantine_reason", None) or "").lower()
+        is_hard_safety_quarantine = any(term in q_reason for term in (
+            "bounce", "hard bounce", "spamtrap", "complaint", "suppressed",
+            "unsubscribe", "stop", "government", ".gov", "deletion",
+        ))
+        if is_hard_safety_quarantine or (email_domain and email_domain.endswith(".gov")):
+            logger.info(f"Lead {lead.id} ({lead.email}) retained in hard safety quarantine (reason: {lead.quarantine_reason}).")
+            return "hard_safety"
+
+    if email_domain:
+        lead.email_domain = email_domain
+
+    raw_website = getattr(lead, "website", None)
+    cleaned_site = clean_website(raw_website) if isinstance(raw_website, str) else ""
+    raw_site_domain = extract_domain_from_url(cleaned_site) or getattr(lead, "website_domain", None)
+    site_domain = raw_site_domain.strip().lower() if isinstance(raw_site_domain, str) else ""
+    if site_domain.startswith("www."):
+        site_domain = site_domain[4:]
+
+    # Rule 1: Free / public email service -> valid to send
+    if email_domain and is_public_email_provider(email_domain):
+        lead.email_domain_match = False
+        lead.email_business_association_status = EmailAssociationStatus.APPROVED.value
+        lead.email_association_reason = "Free/public email service verified as valid to send"
+        lead.is_quarantined = False
+        lead.quarantine_reason = None
+        return "free_email"
+
+    # Rule 2: Same domain -> valid to send
+    if email_domain and site_domain and _domains_match(email_domain, site_domain):
+        lead.website_domain = site_domain
+        lead.email_domain_match = True
+        lead.email_business_association_status = EmailAssociationStatus.MATCHED.value
+        lead.email_association_reason = f"Same domain match ({email_domain} == {site_domain}) — valid to send"
+        lead.is_quarantined = False
+        lead.quarantine_reason = None
+        return "same_domain"
+
+    # Rule 3: Different domain & different email domain -> remove lead website data and route to no_website_design
+    if site_domain and email_domain and not _domains_match(email_domain, site_domain):
+        lead.website = ""
+        lead.website_domain = None
+        lead.website_association_status = "no_website"
+        lead.website_association_reason = (
+            f"Removed website '{site_domain}' (email domain '{email_domain}' differs); routed to no_website_design"
+        )
+        lead.website_candidates = []
+        lead.email_domain_match = False
+        if getattr(lead, "status", None) == LeadStatus.audited:
+            lead.status = LeadStatus.new
+        lead.email_business_association_status = EmailAssociationStatus.APPROVED.value
+        lead.email_association_reason = (
+            f"Removed different website '{site_domain}'; approved email '{email_domain}' for no_website_design"
+        )
+        lead.is_quarantined = False
+        lead.quarantine_reason = None
+        return "diff_domain_cleared_website"
+
+    # Rule 4: Already has no website -> valid to send for no_website_design
+    lead.website = ""
+    lead.website_domain = None
+    lead.website_association_status = "no_website"
+    lead.website_candidates = []
+    lead.email_domain_match = False
+    lead.email_business_association_status = EmailAssociationStatus.APPROVED.value
+    lead.email_association_reason = "No-website lead email verified as valid to send"
+    lead.is_quarantined = False
+    lead.quarantine_reason = None
+    return "no_website_approved"
+
+
+async def _cleanup_cleared_website_audits(db: AsyncSession, lead_ids: List[uuid.UUID]) -> None:
+    """Remove stale website Audit records for leads whose mismatched website data was stripped."""
+    if not lead_ids or not hasattr(db, "execute"):
+        return
+    try:
+        await db.execute(delete(Audit).where(Audit.lead_id.in_(lead_ids)))
+    except Exception as exc:
+        logger.warning(f"Audit cleanup skipped for cleared websites: {exc}")
 
 
 @router.post("/lead/{lead_id}", summary="Verify a specific lead and update quarantine status")
@@ -147,43 +299,11 @@ async def verify_lead_by_id(
         catch_all_probe_enabled=catch_all_enabled,
     )
 
-    lead.email_verification_status = result.status
-    lead.email_verification_details = result.to_dict()
-    lead.email_verified_at = datetime.datetime.now(datetime.timezone.utc)
-
-    # Automatic Quarantine Management
+    outcome_tag = _apply_verification_and_quarantine(lead, result)
+    if outcome_tag == "diff_domain_cleared_website":
+        await _cleanup_cleared_website_audits(db, [lead.id])
     if not result.is_sendable:
-        lead.is_quarantined = True
-        lead.quarantine_reason = result.exclusion_reason or f"Email verification failed: {result.status}"
         logger.info(f"Lead {lead.id} ({lead.email}) quarantined: {lead.quarantine_reason}")
-    else:
-        # Email syntax and mail routing (MX) are valid
-        assoc_status = getattr(lead, "email_business_association_status", None)
-        if is_directory_or_platform_email(lead.email):
-            lead.is_quarantined = True
-            lead.quarantine_reason = "Directory platform email requires independent business association review"
-        elif assoc_status in ("mismatched_source", "invalid_format"):
-            lead.is_quarantined = True
-            lead.quarantine_reason = (
-                getattr(lead, "email_association_reason", None)
-                or f"email_business_association_{assoc_status}"
-            )
-        elif lead.is_quarantined:
-            q_reason = (lead.quarantine_reason or "").lower()
-            # A record may leave quarantine ONLY when its latest verification result AND policy explicitly allow that transition:
-            # 1. Association MUST be confirmed safe ("matched" or "approved")
-            # 2. Previous quarantine reason was strictly related to email verification failure
-            is_verif_only_quarantine = any(term in q_reason for term in (
-                "verification failed", "disposable", "invalid_format", "no valid mx", "nxdomain", "timed out", "dns resolution", "typo"
-            ))
-            is_association_safe = assoc_status in ("matched", "approved")
-
-            if is_verif_only_quarantine and is_association_safe:
-                lead.is_quarantined = False
-                lead.quarantine_reason = None
-                logger.info(f"Lead {lead.id} ({lead.email}) restored following valid email verification (association: {assoc_status}).")
-            else:
-                logger.info(f"Lead {lead.id} ({lead.email}) retained in quarantine (reason: {lead.quarantine_reason}, assoc: {assoc_status}).")
 
     await db.commit()
     await db.refresh(lead)
@@ -202,6 +322,8 @@ async def reverify_lead_ownership_and_deliverability(
     db: AsyncSession,
     website_scrape_enabled: bool = True,
     dry_run: bool = False,
+    discovery_service: Optional[LeadDiscoveryService] = None,
+    http_session: Optional[Any] = None,
 ) -> dict[str, Any]:
     """
     Core Re-verify workflow:
@@ -231,43 +353,47 @@ async def reverify_lead_ownership_and_deliverability(
     # Step 1: Bounded website crawl & candidate extraction
     if website_scrape_enabled and website_url:
         import aiohttp
-        service = LeadDiscoveryService()
-        async with aiohttp.ClientSession() as session:
-            try:
-                is_target, class_reason, primary_cand, candidates, final_url = await service.inspect_website_detailed(
-                    session,
-                    website=website_url,
-                    business_name=lead.business_name,
-                )
-                evidence_url = final_url or website_url
-                scraped_candidates = candidates or []
+        service = discovery_service or LeadDiscoveryService()
+        own_session = http_session is None
+        session = aiohttp.ClientSession() if own_session else http_session
+        try:
+            is_target, class_reason, primary_cand, candidates, final_url = await service.inspect_website_detailed(
+                session,
+                website=website_url,
+                business_name=lead.business_name,
+            )
+            evidence_url = final_url or website_url
+            scraped_candidates = candidates or []
 
-                if "Dead/Unreachable" in class_reason or "Blocked" in class_reason:
-                    outcome_status = "scrape_inconclusive"
-                    outcome_reason = f"Website temporarily unreachable or blocked ({class_reason}); retained for retry without deletion."
-                elif not candidates:
-                    # If existing email already matches company website domain, retain it (Rule B)
-                    old_em_dom = extract_email_domain(initial_email)
-                    if site_domain and old_em_dom and (old_em_dom == site_domain or old_em_dom.endswith("." + site_domain)):
-                        outcome_status = "revalidated"
-                        outcome_reason = f"Confirmed existing company email matches website domain '{site_domain}'."
-                    else:
-                        outcome_status = "no_email_found"
-                        outcome_reason = "No usable business email found on official website; excluded from active outreach pool."
-            except Exception as exc:
+            if "Dead/Unreachable" in class_reason or "Blocked" in class_reason:
                 outcome_status = "scrape_inconclusive"
-                outcome_reason = f"Website scraping encountered transient error ({type(exc).__name__}); retained for retry."
+                outcome_reason = f"Website temporarily unreachable or blocked ({class_reason}); retained for retry without deletion."
+            elif not candidates:
+                # If existing email already matches company website domain, retain it (Rule B)
+                old_em_dom = extract_email_domain(initial_email)
+                if site_domain and old_em_dom and (old_em_dom == site_domain or old_em_dom.endswith("." + site_domain)):
+                    outcome_status = "revalidated"
+                    outcome_reason = f"Confirmed existing company email matches website domain '{site_domain}'."
+                else:
+                    outcome_status = "no_email_found"
+                    outcome_reason = "No usable business email found on official website; excluded from active outreach pool."
+        except Exception as exc:
+            outcome_status = "scrape_inconclusive"
+            outcome_reason = f"Website scraping encountered transient error ({type(exc).__name__}); retained for retry."
+        finally:
+            if own_session:
+                await session.close()
     else:
         old_em_dom = extract_email_domain(initial_email)
         if site_domain and old_em_dom and (old_em_dom == site_domain or old_em_dom.endswith("." + site_domain)):
             outcome_status = "revalidated"
             outcome_reason = f"Confirmed existing company email matches website domain '{site_domain}'."
-        elif getattr(lead, "email_business_association_status", None) == "matched" and not website_url:
+        elif getattr(lead, "email_business_association_status", None) in ("matched", "approved") and not website_url:
             outcome_status = "revalidated"
-            outcome_reason = "Lead association pre-matched; revalidated email syntax and DNS/MX deliverability."
+            outcome_reason = "Lead has no website; revalidated email syntax and DNS/MX deliverability."
         elif not website_url:
-            outcome_status = "no_email_found"
-            outcome_reason = "Lead does not have an official website; excluded from active outreach pool."
+            outcome_status = "no_website_review"
+            outcome_reason = "Lead does not have an official website; revalidated email deliverability without overwriting association status."
         else:
             outcome_status = "revalidated"
 
@@ -337,11 +463,13 @@ async def reverify_lead_ownership_and_deliverability(
         outcome_status = "manual_review"
         outcome_reason = f"Website lists only external domain email ({external_candidates[0]['email']}); retained for operator review without falsely asserting company domain."
         email_to_verify = old_email
-    elif outcome_status != "scrape_inconclusive" and site_domain and old_email and (extract_email_domain(old_email) == site_domain or extract_email_domain(old_email).endswith("." + site_domain)):
-        # Rule B: Existing email matches company domain (when scrape was conclusive)
-        outcome_status = "revalidated"
-        outcome_reason = f"Confirmed existing company email matches website domain '{site_domain}'."
-        email_to_verify = old_email
+    elif outcome_status != "scrape_inconclusive" and site_domain and old_email:
+        old_email_domain = extract_email_domain(old_email) or ""
+        if old_email_domain == site_domain or old_email_domain.endswith("." + site_domain):
+            # Rule B: Existing email matches company domain (when scrape was conclusive)
+            outcome_status = "revalidated"
+            outcome_reason = f"Confirmed existing company email matches website domain '{site_domain}'."
+            email_to_verify = old_email
     elif outcome_status == "inconclusive":
         # Retain existing email
         email_to_verify = old_email
@@ -411,17 +539,7 @@ async def reverify_lead_ownership_and_deliverability(
             lead.email_domain_match = True
             lead.email_business_association_status = EmailAssociationStatus.MATCHED.value
             lead.email_association_reason = f"Confirmed direct domain match with official website '{site_domain}'."
-            lead.email_verification_status = v_res.status
-            lead.email_verification_details = v_res.to_dict()
-            lead.email_verified_at = now_dt
-
-            if not v_res.is_sendable:
-                lead.is_quarantined = True
-                lead.quarantine_reason = v_res.exclusion_reason or f"Email verification failed: {v_res.status}"
-            else:
-                # Leave quarantine only if previously held for verification or domain mismatch
-                lead.is_quarantined = False
-                lead.quarantine_reason = None
+            _apply_verification_and_quarantine(lead, v_res, allow_domain_revalidated_clear=True)
 
             db.add(ActivityLog(
                 event_type="email_reverify_revalidated",
@@ -429,18 +547,35 @@ async def reverify_lead_ownership_and_deliverability(
                 message=f"Re-verify confirmed existing email {old_email} matches website {website_url} (deliverability: {v_res.status}).",
             ))
 
+        elif outcome_status == "no_website_review":
+            # Lead has no official website: update deliverability via central state machine without false website-missing quarantine
+            _apply_verification_and_quarantine(lead, v_res)
+            db.add(ActivityLog(
+                event_type="email_reverify_revalidated",
+                lead_id=lead.id,
+                message=f"Re-verify checked deliverability for no-website lead {lead.business_name} ({old_email}): {v_res.status}.",
+            ))
+
         elif outcome_status == "no_email_found":
-            # Rule E: Exclude from active outreach pool via reversible quarantine
-            lead.is_quarantined = True
-            lead.quarantine_reason = "No usable company email found on official website; excluded from active outreach."
-            lead.email_verification_status = v_res.status
-            lead.email_verification_details = v_res.to_dict()
-            lead.email_verified_at = now_dt
+            # Apply unified routing: if existing email itself has valid MX, route cleanly instead of trapping lead
+            if v_res.is_sendable:
+                outcome_tag = _apply_verification_and_quarantine(lead, v_res)
+                if outcome_tag == "diff_domain_cleared_website":
+                    await _cleanup_cleared_website_audits(db, [lead.id])
+                    outcome_reason = "Removed mismatched website data and routed verified email to no_website_design."
+                else:
+                    outcome_reason = f"Retained valid email ({v_res.status}) under simplified routing."
+            else:
+                lead.is_quarantined = True
+                lead.quarantine_reason = "No usable company email found on official website; excluded from active outreach."
+                lead.email_verification_status = v_res.status
+                lead.email_verification_details = v_res.to_dict()
+                lead.email_verified_at = now_dt
 
             db.add(ActivityLog(
-                event_type="email_reverify_excluded",
+                event_type="email_reverify_excluded" if lead.is_quarantined else "email_reverify_revalidated",
                 lead_id=lead.id,
-                message=f"Re-verify excluded {lead.business_name} ({old_email}): no verified company email found on {website_url}.",
+                message=f"Re-verify processed {lead.business_name} ({old_email}): {outcome_reason}",
             ))
 
         elif outcome_status == "scrape_inconclusive":
@@ -455,17 +590,13 @@ async def reverify_lead_ownership_and_deliverability(
             ))
 
         elif outcome_status == "manual_review":
-            lead.email_business_association_status = EmailAssociationStatus.EXTERNAL_DOMAIN_REVIEW.value
-            lead.email_association_reason = outcome_reason
-            lead.email_verification_status = v_res.status
-            lead.email_verification_details = v_res.to_dict()
-            lead.email_verified_at = now_dt
-            lead.is_quarantined = True
-            lead.quarantine_reason = "External domain contact requires operator review before outreach."
+            outcome_tag = _apply_verification_and_quarantine(lead, v_res)
+            if outcome_tag == "diff_domain_cleared_website":
+                await _cleanup_cleared_website_audits(db, [lead.id])
             db.add(ActivityLog(
-                event_type="email_reverify_manual_review",
+                event_type="email_reverify_revalidated",
                 lead_id=lead.id,
-                message=f"Re-verify placed {lead.business_name} in operator review: external domain email detected.",
+                message=f"Re-verify routed {lead.business_name} ({old_email}) via domain rule ({outcome_tag}).",
             ))
 
         await db.commit()
@@ -573,6 +704,7 @@ async def _run_bulk_verification_job(
                 tasks = [_verify_lead_record(l) for l in leads if l and l.email]
                 results = await asyncio.gather(*tasks, return_exceptions=True)
 
+                cleared_ids = []
                 for item in results:
                     if isinstance(item, Exception):
                         logger.error(f"Bulk verification task exception: {item}")
@@ -590,40 +722,11 @@ async def _run_bulk_verification_job(
                         _BULK_PROGRESS["processed"] += 1
                         continue
 
-                    # Persist verification details and timestamps
-                    lead.email_verification_status = v_res.status
-                    lead.email_verification_details = v_res.to_dict()
-                    lead.email_verified_at = datetime.datetime.now(datetime.timezone.utc)
-
-                    if not v_res.is_sendable:
-                        lead.is_quarantined = True
-                        lead.quarantine_reason = v_res.exclusion_reason or f"Email verification failed: {v_res.status}"
+                    outcome_tag = _apply_verification_and_quarantine(lead, v_res)
+                    if outcome_tag == "diff_domain_cleared_website":
+                        cleared_ids.append(lead.id)
+                    if lead.is_quarantined:
                         _BULK_PROGRESS["quarantined"] += 1
-                    else:
-                        assoc_status = getattr(lead, "email_business_association_status", None)
-                        if is_directory_or_platform_email(lead.email):
-                            lead.is_quarantined = True
-                            lead.quarantine_reason = "Directory platform email requires independent business association review"
-                            _BULK_PROGRESS["quarantined"] += 1
-                        elif assoc_status in ("mismatched_source", "invalid_format"):
-                            lead.is_quarantined = True
-                            lead.quarantine_reason = (
-                                getattr(lead, "email_association_reason", None)
-                                or f"email_business_association_{assoc_status}"
-                            )
-                            _BULK_PROGRESS["quarantined"] += 1
-                        elif lead.is_quarantined:
-                            q_reason = (lead.quarantine_reason or "").lower()
-                            is_verif_only_quarantine = any(term in q_reason for term in (
-                                "verification failed", "disposable", "invalid_format", "no valid mx", "nxdomain", "timed out", "dns resolution", "typo"
-                            ))
-                            is_association_safe = assoc_status in ("matched", "approved")
-
-                            if is_verif_only_quarantine and is_association_safe:
-                                lead.is_quarantined = False
-                                lead.quarantine_reason = None
-                            else:
-                                _BULK_PROGRESS["quarantined"] += 1
 
                     _BULK_PROGRESS["processed"] += 1
                     if v_res.status == "valid":
@@ -635,6 +738,7 @@ async def _run_bulk_verification_job(
                     else:
                         _BULK_PROGRESS["risky"] += 1
 
+                await _cleanup_cleared_website_audits(session, cleared_ids)
                 _BULK_PROGRESS["remaining"] = max(0, _BULK_PROGRESS["total"] - _BULK_PROGRESS["processed"])
                 await session.commit()
 
@@ -685,7 +789,10 @@ async def bulk_verify_leads(
 
     stmt = select(Lead.id)
     if payload.lead_ids:
-        uids = [uuid.UUID(lid) for lid in payload.lead_ids]
+        try:
+            uids = [uuid.UUID(lid) for lid in payload.lead_ids]
+        except ValueError:
+            raise HTTPException(status_code=400, detail="One or more lead IDs are not valid UUIDs")
         stmt = stmt.where(Lead.id.in_(uids))
     elif payload.unverified_only:
         stmt = stmt.where(Lead.email_verification_status == "unverified")
@@ -884,7 +991,7 @@ async def reverify_legacy_quarantine_leads(
             retained_count += 1
             if not payload.dry_run:
                 lead.email_verification_status = v_res.status
-                lead.email_verification_details = v_res.details
+                lead.email_verification_details = v_res.to_dict()
                 lead.quarantine_reason = "; ".join(independent_exclusions)
             results.append({
                 "lead_id": str(lead.id),
@@ -899,7 +1006,7 @@ async def reverify_legacy_quarantine_leads(
             if not payload.dry_run:
                 lead.email_verification_status = "valid"
                 lead.email_verified_at = datetime.datetime.now(datetime.timezone.utc)
-                lead.email_verification_details = v_res.details
+                lead.email_verification_details = v_res.to_dict()
                 lead.is_quarantined = False
                 lead.quarantine_reason = None
             results.append({
@@ -969,7 +1076,10 @@ async def get_email_verification_stats(db: AsyncSession = Depends(get_db)) -> di
         and_(
             Lead.email_verification_status == "valid",
             Lead.is_quarantined == False,
-            Lead.email_business_association_status.in_(["unverified_association", "external_domain_review", "pending_review", "unverified"]),
+            or_(
+                Lead.email_business_association_status.in_(["unverified_association", "external_domain_review", "pending_review", "unverified"]),
+                Lead.email_business_association_status.is_(None),
+            ),
         )
     )
     demo_cand_res = await db.execute(demo_cand_stmt)
@@ -1019,8 +1129,9 @@ async def get_email_verification_stats(db: AsyncSession = Depends(get_db)) -> di
 @router.get("/leads", summary="List leads with deliverability filters")
 async def get_verification_leads(
     view: str = Query("all", pattern="^(all|active|sendable|unverified|pending|quarantined|demo_only|corporate_review|corporate_pending_review)$", description="active | sendable | unverified | pending | quarantined | demo_only | corporate_review | all"),
-    scope: Optional[str] = Query("all", description="all | active | quarantined (used with unverified view)"),
+    scope: Optional[str] = Query("all", description="all | active | quarantined | retryable (used with unverified view)"),
     status: Optional[str] = Query(None, description="Filter by email_verification_status"),
+    website_filter: str = Query("all", pattern="^(all|no_website|has_website)$", description="Filter by website presence: all | no_website | has_website"),
     search: Optional[str] = Query(None, description="Search by business name, email, or website"),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=100),
@@ -1031,6 +1142,21 @@ async def get_verification_leads(
     Segregates Confirmed Sendable Leads from Pending Unverified, Quarantined, Demo-Only, and Corporate Domain Review Leads.
     """
     stmt = select(Lead)
+
+    if website_filter != "all":
+        stmt = stmt.outerjoin(Audit, Lead.id == Audit.lead_id)
+        no_website_expr = or_(
+            Lead.website.is_(None),
+            Lead.website == "",
+            Lead.website.in_(["none", "n/a", "no", "null", "false", "-", "http://", "https://"]),
+            Lead.website_association_status == "no_website",
+            Audit.error_message.ilike("SITE_STATUS:PARKED%"),
+            Audit.error_message.ilike("SITE_STATUS:DEMO%"),
+        )
+        if website_filter == "no_website":
+            stmt = stmt.where(no_website_expr)
+        else:
+            stmt = stmt.where(~no_website_expr)
 
     if view in ("active", "sendable"):
         stmt = stmt.where(
@@ -1046,7 +1172,10 @@ async def get_verification_leads(
             and_(
                 Lead.is_quarantined == False,
                 Lead.email_verification_status == "valid",
-                Lead.email_business_association_status.in_(["unverified_association", "external_domain_review", "pending_review", "unverified"]),
+                or_(
+                    Lead.email_business_association_status.in_(["unverified_association", "external_domain_review", "pending_review", "unverified"]),
+                    Lead.email_business_association_status.is_(None),
+                ),
                 func.lower(func.split_part(Lead.email, "@", 2)).notin_(public_domains_tuple),
             )
         )
@@ -1056,12 +1185,21 @@ async def get_verification_leads(
             and_(
                 Lead.is_quarantined == False,
                 Lead.email_verification_status == "valid",
-                Lead.email_business_association_status.in_(["unverified_association", "external_domain_review", "pending_review", "unverified"]),
+                or_(
+                    Lead.email_business_association_status.in_(["unverified_association", "external_domain_review", "pending_review", "unverified"]),
+                    Lead.email_business_association_status.is_(None),
+                ),
                 func.lower(func.split_part(Lead.email, "@", 2)).in_(public_domains_tuple),
             )
         )
     elif view in ("unverified", "pending"):
-        stmt = stmt.where(Lead.email_verification_status == "unverified")
+        if status and status != "all":
+            # Respect explicit status filter (e.g. timeout, error, not_found, risky) without contradicting unverified
+            pass
+        elif scope == "retryable":
+            stmt = stmt.where(Lead.email_verification_status.in_(["unverified", "timeout", "error", "risky", "not_found"]))
+        else:
+            stmt = stmt.where(Lead.email_verification_status == "unverified")
         if scope == "active":
             stmt = stmt.where(Lead.is_quarantined == False)
         elif scope == "quarantined":
@@ -1228,34 +1366,29 @@ async def bulk_promote_leads(
 
     promoted = []
     failed = []
+    cleared_ids = []
+    leads_to_verify = [l for l in leads if l.email]
+    verif_results = await _verify_leads_concurrently(leads_to_verify)
 
     for lead in leads:
         if not lead.email:
             failed.append({"id": str(lead.id), "reason": "Missing email"})
             continue
 
-        v_res = await email_verifier.verify_email(
-            email=lead.email,
-            smtp_probe_enabled=False,
-            catch_all_probe_enabled=False,
-        )
+        v_res = verif_results[lead.id]
+        outcome_tag = _apply_verification_and_quarantine(lead, v_res)
+        if outcome_tag == "diff_domain_cleared_website":
+            cleared_ids.append(lead.id)
 
-        lead.email_verification_status = v_res.status
-        lead.email_verification_details = v_res.to_dict()
-        lead.email_verified_at = datetime.datetime.now(datetime.timezone.utc)
-
-        if not v_res.is_sendable:
-            lead.is_quarantined = True
-            lead.quarantine_reason = v_res.exclusion_reason or f"Email verification failed: {v_res.status}"
-            failed.append({"id": str(lead.id), "reason": lead.quarantine_reason})
+        if outcome_tag in ("invalid_mx", "suppressed", "directory", "hard_safety"):
+            failed.append({"id": str(lead.id), "reason": lead.quarantine_reason or f"Blocked ({outcome_tag})"})
             continue
 
-        lead.email_business_association_status = EmailAssociationStatus.APPROVED.value
-        lead.email_association_reason = f"Bulk approved by {reviewer}: {justification}"
-        lead.is_quarantined = False
-        lead.quarantine_reason = None
+        if justification and outcome_tag not in ("same_domain",):
+            lead.email_association_reason = f"Approved by {reviewer}: {justification}"
         promoted.append(str(lead.id))
 
+    await _cleanup_cleared_website_audits(db, cleared_ids)
     await db.commit()
 
     if promoted:
@@ -1270,6 +1403,62 @@ async def bulk_promote_leads(
         "failed_count": len(failed),
         "promoted_ids": promoted,
         "failed": failed,
+    }
+
+
+@router.post("/bulk-check", summary="Synchronously verify deliverability for a selected batch of leads")
+async def bulk_check_emails(
+    payload: BulkCheckRequest,
+    db: AsyncSession = Depends(get_db),
+    current_operator: dict = Depends(require_authorized_operator),
+) -> dict[str, Any]:
+    """
+    Runs fast concurrent syntax and DNS/MX verification for a batch of selected leads
+    and returns exact per-batch verification outcomes immediately.
+    """
+    unique_ids = list(dict.fromkeys(payload.lead_ids))
+    try:
+        lead_uuids = [uuid.UUID(lid) for lid in unique_ids]
+    except ValueError:
+        raise HTTPException(status_code=400, detail="All lead_ids must be valid UUIDs")
+
+    result = await db.execute(select(Lead).where(Lead.id.in_(lead_uuids)))
+    leads = result.scalars().all()
+    verif_results = await _verify_leads_concurrently([l for l in leads if l.email])
+
+    valid_count = 0
+    quarantined_count = 0
+    failed_count = 0
+    cleared_ids = []
+    for lead in leads:
+        if not lead.email:
+            failed_count += 1
+            continue
+        v_res = verif_results[lead.id]
+        outcome_tag = _apply_verification_and_quarantine(lead, v_res)
+        if outcome_tag == "diff_domain_cleared_website":
+            cleared_ids.append(lead.id)
+        if v_res.is_sendable:
+            valid_count += 1
+        else:
+            failed_count += 1
+        if lead.is_quarantined:
+            quarantined_count += 1
+
+    await _cleanup_cleared_website_audits(db, cleared_ids)
+    reviewer = (current_operator.get("sub") or "authenticated operator").strip()
+    if leads:
+        db.add(ActivityLog(
+            event_type="bulk_email_check",
+            message=f"Verified {len(leads)} selected lead(s) by {reviewer}: {valid_count} deliverable, {failed_count} failed MX/syntax ({len(cleared_ids)} website mismatches moved to no_website_design).",
+        ))
+    await db.commit()
+
+    return {
+        "checked_count": len(leads),
+        "valid_count": valid_count,
+        "quarantined_count": quarantined_count,
+        "failed_count": failed_count,
     }
 
 
@@ -1348,13 +1537,39 @@ async def promote_lead_to_sendable(
             "is_sendable": False,
         }
 
-    # Verification passed — approve association and clear any residual quarantine
-    lead.email_business_association_status = EmailAssociationStatus.APPROVED.value
-    lead.email_association_reason = (
-        f"Approved by {reviewer}: {justification}"
-    )
-    lead.is_quarantined = False
-    lead.quarantine_reason = None
+    if getattr(lead, "is_suppressed", False) is True or is_directory_or_platform_email(lead.email):
+        lead.is_quarantined = True
+        lead.quarantine_reason = (
+            "Email is globally suppressed"
+            if getattr(lead, "is_suppressed", False) is True
+            else "Directory platform email cannot be promoted to Active Sendable"
+        )
+        await db.commit()
+        return {
+            "lead_id": str(lead.id),
+            "outcome": "failed",
+            "reason": lead.quarantine_reason,
+            "verification_status": v_res.status,
+            "is_quarantined": True,
+            "is_sendable": False,
+        }
+
+    # Verification passed — route via unified 3-rule state machine
+    outcome_tag = _apply_verification_and_quarantine(lead, v_res)
+    if outcome_tag == "diff_domain_cleared_website":
+        await _cleanup_cleared_website_audits(db, [lead.id])
+    elif outcome_tag in ("suppressed", "directory", "hard_safety"):
+        await db.commit()
+        return {
+            "lead_id": str(lead.id),
+            "outcome": "failed",
+            "reason": lead.quarantine_reason or "Lead blocked by safety policy",
+            "verification_status": v_res.status,
+            "is_quarantined": True,
+            "is_sendable": False,
+        }
+    if justification and outcome_tag not in ("same_domain",):
+        lead.email_association_reason = f"Approved by {reviewer}: {justification}"
 
     await db.commit()
 
@@ -1434,33 +1649,38 @@ async def bulk_reverify_leads(
     records_excluded = 0
     revalidated_count = 0
 
-    for l in filtered_leads:
-        em_dom = extract_email_domain(l.email)
-        site_dom = extract_domain_from_url(clean_website(l.website))
-        is_mismatch = bool(em_dom and site_dom and em_dom != site_dom and not em_dom.endswith("." + site_dom) and not site_dom.endswith("." + em_dom))
-        if is_mismatch:
-            domain_mismatches_identified += 1
+    import aiohttp
+    shared_discovery = LeadDiscoveryService()
+    async with aiohttp.ClientSession() as shared_http:
+        for l in filtered_leads:
+            em_dom = extract_email_domain(l.email)
+            site_dom = extract_domain_from_url(clean_website(l.website))
+            is_mismatch = bool(em_dom and site_dom and em_dom != site_dom and not em_dom.endswith("." + site_dom) and not site_dom.endswith("." + em_dom))
+            if is_mismatch:
+                domain_mismatches_identified += 1
 
-        rec_result = await reverify_lead_ownership_and_deliverability(
-            lead=l,
-            db=db,
-            website_scrape_enabled=True,
-            dry_run=payload.dry_run,
-        )
-        status = rec_result["outcome_status"]
-        if status == "corrected":
-            website_replacements_found += 1
-            emails_corrected += 1
-        elif status == "revalidated":
-            revalidated_count += 1
-        elif status == "manual_review":
-            retained_for_manual_review += 1
-        elif status == "scrape_inconclusive":
-            records_with_scraping_failures += 1
-        elif status == "no_email_found":
-            records_excluded += 1
+            rec_result = await reverify_lead_ownership_and_deliverability(
+                lead=l,
+                db=db,
+                website_scrape_enabled=True,
+                dry_run=payload.dry_run,
+                discovery_service=shared_discovery,
+                http_session=shared_http,
+            )
+            status = rec_result["outcome_status"]
+            if status == "corrected":
+                website_replacements_found += 1
+                emails_corrected += 1
+            elif status == "revalidated":
+                revalidated_count += 1
+            elif status == "manual_review":
+                retained_for_manual_review += 1
+            elif status == "scrape_inconclusive":
+                records_with_scraping_failures += 1
+            elif status == "no_email_found":
+                records_excluded += 1
 
-        results.append(rec_result)
+            results.append(rec_result)
 
     return {
         "mode": "dry_run" if payload.dry_run else "applied",
@@ -1473,4 +1693,98 @@ async def bulk_reverify_leads(
         "records_with_scraping_failures": records_with_scraping_failures,
         "records_excluded_from_active_pool": records_excluded,
         "results": results,
+    }
+
+
+@router.post("/resolve-all-stuck", summary="Verify & activate all pending/review/mismatched leads using simplified routing")
+async def resolve_all_stuck_leads(
+    db: AsyncSession = Depends(get_db),
+    current_operator: dict = Depends(require_authorized_operator),
+) -> dict[str, Any]:
+    """
+    Runs all non-suppressed pending, unapproved, and mismatched leads through MX verification:
+    - Free email provider -> valid to send (approved)
+    - Same domain -> valid to send (matched)
+    - Different domain -> remove website data from lead & approve for no_website_design
+    """
+    stmt = select(Lead).where(
+        and_(
+            Lead.is_suppressed == False,
+            Lead.email.isnot(None),
+            Lead.email != "",
+            or_(
+                Lead.email_verification_status != "valid",
+                Lead.is_quarantined == True,
+                Lead.email_business_association_status.notin_(["matched", "approved"]),
+                Lead.email_business_association_status.is_(None),
+            ),
+        )
+    )
+    res = await db.execute(stmt)
+    candidates = list(res.scalars().all())
+
+    # Skip permanently failed syntax/disposable/NXDOMAIN unless retryable timeout/error/unverified
+    leads_to_process: List[Lead] = []
+    for lead in candidates:
+        q_lower = (getattr(lead, "quarantine_reason", None) or "").lower()
+        is_hard = any(
+            term in q_lower for term in ("bounce", "complaint", "suppressed", "unsubscribe", "stop", "government", ".gov", "deletion")
+        )
+        if is_hard or getattr(lead, "email_verification_status", "") in ("invalid", "disposable"):
+            continue
+        leads_to_process.append(lead)
+
+    verif_results = await _verify_leads_concurrently(leads_to_process, max_concurrency=20)
+
+    counts = {
+        "free_email": 0,
+        "same_domain": 0,
+        "diff_domain_cleared_website": 0,
+        "no_website_approved": 0,
+        "invalid_mx": 0,
+        "suppressed": 0,
+        "directory": 0,
+        "hard_safety": 0,
+    }
+    cleared_ids: List[uuid.UUID] = []
+
+    for lead in leads_to_process:
+        v_res = verif_results.get(lead.id)
+        if not v_res:
+            continue
+        tag = _apply_verification_and_quarantine(lead, v_res)
+        counts[tag] = counts.get(tag, 0) + 1
+        if tag == "diff_domain_cleared_website":
+            cleared_ids.append(lead.id)
+
+    await _cleanup_cleared_website_audits(db, cleared_ids)
+    reviewer = (current_operator.get("sub") or "authenticated operator").strip()
+    activated = (
+        counts["free_email"]
+        + counts["same_domain"]
+        + counts["diff_domain_cleared_website"]
+        + counts["no_website_approved"]
+    )
+    if leads_to_process:
+        db.add(ActivityLog(
+            event_type="resolve_all_stuck_leads",
+            message=(
+                f"Resolved {len(leads_to_process)} stuck lead(s) by {reviewer}: "
+                f"{activated} activated ({counts['free_email']} free email, "
+                f"{counts['same_domain']} same domain, "
+                f"{counts['diff_domain_cleared_website']} moved to no_website_design, "
+                f"{counts['no_website_approved']} no-website), {counts['invalid_mx']} failed MX."
+            ),
+        ))
+    await db.commit()
+
+    return {
+        "processed_count": len(leads_to_process),
+        "activated_count": activated,
+        "free_email_activated": counts["free_email"],
+        "same_domain_activated": counts["same_domain"],
+        "diff_domain_moved_to_no_website": counts["diff_domain_cleared_website"],
+        "no_website_activated": counts["no_website_approved"],
+        "failed_mx_count": counts["invalid_mx"],
+        "directory_or_safety_held": counts["directory"] + counts["hard_safety"] + counts["suppressed"],
     }

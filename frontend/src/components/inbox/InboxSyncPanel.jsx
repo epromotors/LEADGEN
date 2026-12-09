@@ -70,14 +70,19 @@ function AiStatusPanel() {
           </span>
         </div>
 
-        {/* Ollama pill */}
-        {status.ollama_reachable ? (
+        {/* Cloud / Ollama Status Pill */}
+        {status.cloud_ready ? (
+          <span className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-400 bg-emerald-900/20 border border-emerald-700/40 px-2.5 py-1 rounded-full">
+            <CheckCircle2 size={12} />
+            Cloud AI Connected ({status.active_provider === 'groq' ? 'Groq' : 'Gemini'})
+          </span>
+        ) : status.ollama_reachable ? (
           <span className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-400 bg-emerald-900/20 border border-emerald-700/40 px-2.5 py-1 rounded-full">
             <CheckCircle2 size={12} /> Ollama Connected
           </span>
         ) : (
           <span className="flex items-center gap-1.5 text-[11px] font-semibold text-rose-400 bg-rose-900/20 border border-rose-700/40 px-2.5 py-1 rounded-full">
-            <WifiOff size={12} /> Ollama Unreachable
+            <WifiOff size={12} /> AI LLM Unreachable
           </span>
         )}
       </div>
@@ -93,13 +98,12 @@ function AiStatusPanel() {
           </div>
         )}
 
-        {/* Install Ollama callout */}
-        {!status.ollama_reachable && (
+        {/* Install / Enable Callout (only shown if neither Cloud AI nor Ollama is ready) */}
+        {!status.cloud_ready && !status.ollama_reachable && (
           <div className="text-[11px] bg-slate-800/60 border border-slate-700 rounded px-3 py-2 space-y-1">
             <p className="font-semibold text-slate-300">Enable LLM classification:</p>
             <p className="text-slate-400">
-              Install Ollama and run <code className="text-violet-300 bg-slate-900 px-1 rounded">ollama pull qwen2.5:3b</code>.{' '}
-              <a href="https://ollama.com/download" target="_blank" rel="noreferrer" className="text-blue-400 underline">Download Ollama →</a>
+              Configure <code className="text-violet-300 bg-slate-900 px-1 rounded">GROQ_API_KEY_1</code> / <code className="text-violet-300 bg-slate-900 px-1 rounded">GEMINI_API_KEY</code> or run <code className="text-violet-300 bg-slate-900 px-1 rounded">ollama pull qwen2.5:3b</code>.
             </p>
           </div>
         )}

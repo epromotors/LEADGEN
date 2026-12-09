@@ -1,0 +1,87 @@
+# ====================================================================
+# MASTER KEYWORDS LIST ACROSS ALL NICHES (72 CATEGORIES)
+# Format: Category | keyword 1 | keyword 2 | ...
+# ====================================================================
+
+[KEYWORDS]
+# --- B2B, Trade & Industrial ---
+Import Export | import export company | trading company | freight forwarding | customs clearance | logistics company | shipping company
+Manufacturer | manufacturing company | factory | production company | industrial supplier | fabrication workshop | steel fabrication
+Printing & Signage | printing press | signage company | flex printing | banner printing | offset printing | digital printing shop
+Cargo & Movers | packers and movers | cargo company | relocation services | moving company | furniture movers | international movers
+Spare Parts Shop | auto spare parts | car spare parts shop | industrial spare parts | mechanical parts supplier | used spare parts
+Security Services | security company | guard services | CCTV installation | security systems | alarm systems | access control
+Architecture Firm | architecture firm | architectural consultants | structural engineer | building design company | civil engineering firm
+Recruitment Agency | recruitment agency | staffing agency | HR consultants | manpower supply | employment agency | headhunting firm
+Typing Center | typing center | PRO services | document typing | visa typing | trade license typing | government services center
+PRO Services | PRO services | visa consultants | Emirates ID services | trade license renewal | business setup consultants | company formation
+Marine Services | marine services | boat repair | yacht maintenance | marine engineering | boat rental | marine spare parts
+Storage Facilities | self storage facility | storage units near me | mini storage company | climate controlled storage | moving and storage | storage rental
+
+# --- Home Services, Trades & Contractors ---
+Interior Design | interior design company | interior decorator | fit out company | furniture shop | home renovation | office renovation
+Cleaning Services | cleaning company | home cleaning services | office cleaning | deep cleaning services | housekeeping services | facility management
+Roof & Exterior Cleaning | roof cleaning service | roof moss removal | gutter cleaning service | pressure washing service | power washing company | soft wash roof cleaning
+Roofing Contractors | roofing contractor | roof installation company | roof repair service | roofer near me | residential roofing company | commercial roofing contractor
+Landscaping & Gardening | landscaping company | landscape contractor | gardening services | lawn care service | garden maintenance service | tree service company
+Home Improvement & Remodeling | home improvement contractor | remodeling contractor | kitchen remodeling company | bathroom remodeling contractor | general contractor | home renovation contractor | handyman service
+HVAC Contractors | hvac contractor | ac repair company | air conditioning installation | heating and cooling company | furnace repair service | air duct cleaning service
+Plumbing Services | plumbing company | emergency plumber | 24 hour plumber | drain cleaning service | sewer repair company
+Electrical Contractors | electrician near me | electrical contractor | residential electrician | commercial electrician | ev charger installation
+Solar Energy Installation | solar panel installation | solar energy company | solar installer near me | residential solar company | commercial solar installation | solar power company
+Pest Control Services | pest control company | termite control service | rodent control | bed bug treatment | exterminator near me
+Window & Glass Services | window replacement company | window installation service | glass repair shop | skylight installation
+Flooring & Tiling | flooring contractor | hardwood floor installer | tile installation service | laminate flooring company
+Driveway & Concrete | driveway paving contractor | asphalt paving company | concrete contractor | paver installation company
+Fence & Gate Services | fence installation company | fence repair service | gate installation service
+Garage & Storage Solutions | garage organization company | custom garage cabinets | garage storage solutions
+Pool Service | pool maintenance company | pool cleaning service | swimming pool repair
+Waterproofing & Damp Proofing | basement waterproofing company | foundation repair company | damp proofing specialist
+Painting Contractors | painting contractor | house painter | interior painter | exterior painting company | commercial painting contractor | residential painting service
+Locksmith Services | locksmith near me | emergency locksmith | 24 hour locksmith | residential locksmith | commercial locksmith | locksmith company
+Appliance Repair | appliance repair service | refrigerator repair | washing machine repair | oven repair service | dryer repair service
+Garage Door Services | garage door repair | garage door installation | overhead door company | automatic gate repair
+Tree Services | tree removal service | tree trimming company | arborist near me | stump grinding service
+Septic & Waste Management | septic tank service | septic pumping company | junk removal service | dumpster rental company
+Chimney & Fireplace | chimney sweep | chimney repair service | fireplace installation | air duct and chimney cleaning
+Moving & Hauling | local movers | commercial moving company | piano movers | junk hauling service
+
+# --- Healthcare, Medical & Wellness ---
+Dental Care | dental clinic | dentist | dental center | orthodontist | teeth whitening clinic | dental surgery
+Skin Care Clinic | skin care clinic | dermatology clinic | beauty clinic | laser hair removal | aesthetic clinic | cosmetic clinic
+Pharmacy | pharmacy | medical store | chemist shop | dispensary | medicine shop
+Optical Shop | optical shop | eyewear store | spectacles shop | optician | contact lens shop
+Ayurvedic & Herbal Clinic | ayurvedic clinic | herbal clinic | naturopathy center | Unani clinic | alternative medicine | homeopathy clinic
+Chiropractic & Physio | chiropractor near me | physiotherapy clinic | physical therapy center
+Massage Therapy & Spa | massage therapy center | day spa near me | massage therapist | deep tissue massage | spa and wellness center | relaxation spa
+Beauty & Personal Care | hair salon | barbershop | nail salon | med spa
+Gym & Fitness Center | gym | fitness center | health club | personal trainer | CrossFit gym | yoga studio
+Tattoo & Piercing Studio | tattoo shop | tattoo studio | piercing studio | tattoo artist near me | custom tattoo shop | body piercing shop
+Mental Health & Counseling | counseling center | family therapist | psychologist clinic | speech therapy clinic | occupational therapy clinic
+
+# --- Automotive & Transport ---
+Car Repair & Garage | car repair garage | auto workshop | car service center | auto repair shop | vehicle maintenance | car mechanic
+Towing & Auto Recovery | towing company | tow truck service | roadside assistance | emergency towing service | car recovery service | vehicle towing near me
+Car Dealerships | used car dealer | car dealership near me | auto dealer | pre-owned vehicles dealer | new car dealer | automotive dealer
+Driving School | driving school | driving institute | driving lessons | motor driving center | RTA approved driving school
+Auto Detailing & Body Shop | auto body shop | collision repair center | car detailing service | window tinting shop | car wrap shop | windshield repair
+
+# --- Professional, Legal & Financial Services ---
+Real Estate Agents | real estate agency | property consultant | real estate broker | property management | real estate office | property dealer
+Law Firms | personal injury lawyer | family law attorney | immigration lawyer | criminal defense attorney
+Accounting & Tax Services | accounting firm | tax accountant | bookkeeping services | tax preparation service | cpa firm | small business accountant
+Financial & Mortgage Services | mortgage broker | financial advisor | mortgage company | loan officer | financial planning services | independent financial adviser
+Insurance Agency | insurance agency | insurance broker | life insurance agent | home insurance broker | business insurance company | car insurance broker
+Money Exchange | money exchange | currency exchange | forex exchange | remittance services | Western Union agent
+IT Services Company | IT services company | managed IT services | IT support company | network solutions | software company | cloud services provider
+IT Support & Computer Repair | it support company | computer repair shop | managed it services | tech support service | laptop repair near me | network support company
+
+# --- Retail, Events, Food & Hospitality ---
+Tailoring & Alterations | tailoring shop | alterations shop | custom tailor | gents tailor | ladies tailor | garment alterations
+Photography Studio | photography studio | wedding photographer | event photographer | photo studio | videography services
+Event Management | event management company | event planner | wedding planner | event decorator | corporate events | party organizer
+Wedding Planners | wedding planner | wedding organizer | bridal services | wedding decoration | wedding venue | wedding coordinator
+Catering Company | catering company | corporate catering | event catering | food catering services | buffet catering | industrial catering
+Nursery & Daycare | nursery school | daycare center | kindergarten | child care center | play school | early learning center
+Oud & Perfume Shop | oud shop | perfume shop | Arabic perfume | bakhoor shop | attar shop | fragrance store
+Gold & Jewellery Shop | gold jewellery shop | jewellery store | diamond

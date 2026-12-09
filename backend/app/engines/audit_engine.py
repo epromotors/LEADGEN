@@ -80,7 +80,7 @@ try:
     from auditor.crawler import crawl_site, audit_page_seo, aggregate_site_issues
     from auditor.email_finder import find_domain_email, should_update_email
     from reporter.pdf_report import build_pdf
-    from config import SCORE_WEIGHTS, TEST_SCORES
+    from config import SCORE_WEIGHTS, TEST_SCORES, TIMEOUT
     # ── v5.0 new modules ─────────────────────────────────────────────────────
     from auditor.indexability import (
         audit_noindex as audit_noindex_idx,
@@ -255,6 +255,11 @@ def _run_audit_sync(
 
     req_url = normalize_url(requested_url or url)
     url = normalize_url(url)
+    if _BROWSER_MODULE_AVAILABLE:
+        _ok_ssrf, _ssrf_reason = _browser_validate_url(url)
+        if not _ok_ssrf:
+            raise ConnectionError(f"Blocked unsafe URL {url}: {_ssrf_reason}")
+
     session = make_session()
 
     # Fetch homepage
@@ -263,6 +268,7 @@ def _run_audit_sync(
     page = fetch_page(url, session)
     home_elapsed_ms = round((time.perf_counter() - t_home_start) * 1000)
     if not page["ok"]:
+        session.close()
         logger.warning(
             "[audit_engine] Failed to fetch homepage %s in %d ms: %s",
             url, home_elapsed_ms, page.get("error", "unknown error")
@@ -598,6 +604,7 @@ def _run_audit_sync(
     except Exception as _geo_err:
         logger.warning(f"[audit_engine] GEO supplement generation error: {_geo_err}")
 
+    session.close()
     return {
         "audit_results": audit_results,
         "score": score,
@@ -1003,6 +1010,8 @@ async def run_audit(
                 "website":       website,
                 "business_name": lead.business_name,
                 "lead_status":   lead.status,
+                "email":         lead.email,
+                "website_association_status": getattr(lead, "website_association_status", None),
             }
 
         lead_data = await _db_micro(_phase1)
@@ -1049,14 +1058,27 @@ async def run_audit(
             async def _skip_write(db):
                 audit = await db.get(Audit, audit_id)
                 lead  = await db.get(Lead, lead_uuid)
+                is_transient_or_error = site_type in (SiteType.CLASSIFICATION_ERROR, SiteType.UNKNOWN)
                 if audit:
                     audit.error_message = site_status_tag(site_type)
                     audit.audit_summary = f"Website is a {label}. Full SEO audit skipped. {site_reason}"
-                    audit.status        = AuditStatus.failed if site_type == SiteType.CLASSIFICATION_ERROR else AuditStatus.done
-                    audit.audit_lifecycle = "BLOCKED"
-                    audit.audit_results = {"lifecycle": "BLOCKED", "classification": {"status": site_type.value, "reason": site_reason}}
+                    audit.status        = AuditStatus.failed if is_transient_or_error else AuditStatus.done
+                    audit.audit_lifecycle = "FAILED" if is_transient_or_error else "BLOCKED"
+                    audit.audit_results = {"lifecycle": audit.audit_lifecycle, "classification": {"status": site_type.value, "reason": site_reason}}
+                    if site_type == SiteType.UNREACHABLE:
+                        reason_l = (site_reason or "").lower()
+                        is_blocked_or_rate_limited = any(
+                            k in reason_l for k in ("403", "401", "429", "cloudflare", "captcha", "waf", "forbidden", "too many requests")
+                        )
+                        if not is_blocked_or_rate_limited:
+                            audit.site_summary = {
+                                **(audit.site_summary or {}),
+                                "is_persistent": True,
+                                "verified_failure": True,
+                                "reason": site_reason,
+                            }
                 if lead and lead.status not in (LeadStatus.emailed, LeadStatus.replied, LeadStatus.converted):
-                    lead.status = LeadStatus.audited
+                    lead.status = LeadStatus.new if is_transient_or_error else LeadStatus.audited
                 log = ActivityLog(
                     event_type="audit_skipped",
                     lead_id=lead_uuid,
@@ -1147,13 +1169,27 @@ async def run_audit(
     except Exception as e:
         logger.warning(f"[audit_engine] extract_business_name failed: {e}")
 
-    # ── PHASE 4b: Domain email correction (pure CPU, no DB) ──────────────────
+    # ── PHASE 4b: Domain email correction & live verification (no DB held) ──
     # If the scraper stored a third-party email (e.g. support@webador.com) but
-    # the site has its own domain email (info@vertexindustries.es), update it.
+    # the site has its own domain email (info@vertexindustries.es), update & verify it.
     corrected_email     = None  # will be set if we decide to update
     old_email_snapshot  = None  # original email — captured in phase 5 DB write
+    verified_found_res  = None
     if found_email:
         logger.info(f"[audit_engine] Email finder result: {found_email} ({email_source})")
+        try:
+            from auditor.email_finder import should_update_email as _sue_pre
+            from urllib.parse import urlparse as _up_pre
+            pre_host = _up_pre(audit_target).netloc.lower().lstrip("www.")
+            if _sue_pre(lead_data.get("email") or "", found_email, pre_host):
+                from app.services.email_verifier_service import email_verifier
+                verified_found_res = await email_verifier.verify_email(
+                    email=found_email,
+                    smtp_probe_enabled=False,
+                    catch_all_probe_enabled=False,
+                )
+        except Exception as _ve:
+            logger.warning(f"[audit_engine] Pre-verification of {found_email} failed: {_ve}")
 
     # ── PHASE 5: Write all audit results to DB (short DB write) ──────────────
     db_cols = _map_to_db_columns(audit_results, score)
@@ -1277,6 +1313,16 @@ async def run_audit(
             if lead and lead.status not in (LeadStatus.emailed, LeadStatus.replied, LeadStatus.converted):
                 lead.status = LeadStatus.audited
 
+            # ── Live website association & domain email sync ──────────────────
+            from urllib.parse import urlparse as _up
+            from datetime import datetime as _dt, timezone as _tz
+            host = _up(audit_target).netloc.lower().lstrip("www.")
+            if lead and host:
+                if getattr(lead, "website_association_status", None) in (None, "", "unverified"):
+                    lead.website_association_status = "verified_primary"
+                if not getattr(lead, "website_domain", None):
+                    lead.website_domain = host
+
             # ── Domain email auto-correction ──────────────────────────────────
             # Only update email if:
             #   - We found a domain-matched email on the website
@@ -1284,23 +1330,73 @@ async def run_audit(
             #   - The lead has never been emailed (don't surprise an already-sent campaign)
             if lead and found_email:
                 from auditor.email_finder import should_update_email as _sue
-                from urllib.parse import urlparse as _up
-                host = _up(audit_target).netloc.lower().lstrip("www.")
                 if _sue(lead.email or "", found_email, host):
                     from sqlalchemy import select as _select
                     existing_lead = (await db.execute(_select(Lead).where(Lead.email == found_email, Lead.id != lead.id))).scalar_one_or_none()
                     if not existing_lead:
                         old_email_snapshot  = lead.email
                         corrected_email     = found_email
+                        found_dom           = found_email.split("@", 1)[1].strip().lower() if "@" in found_email else ""
                         lead.email          = found_email
+                        lead.email_domain   = found_dom or None
+                        lead.website_domain = host or lead.website_domain
+                        lead.email_domain_match = bool(
+                            found_dom and host and (found_dom == host or found_dom.endswith("." + host) or host.endswith("." + found_dom))
+                        )
+                        lead.email_source_url = audit_target
+                        lead.email_source_type = email_source or "audit_email_finder"
+                        lead.email_extraction_method = "audit_email_finder"
+
+                        if verified_found_res is not None:
+                            lead.email_verification_status = verified_found_res.status
+                            lead.email_verification_details = verified_found_res.to_dict()
+                            lead.email_verified_at = _dt.now(_tz.utc)
+                        else:
+                            lead.email_verification_status = "unverified"
+                            lead.email_verified_at = None
+                            lead.email_verification_details = None
+
+                        web_assoc = getattr(lead, "website_association_status", None)
+                        if web_assoc in ("candidate_match", "conflicting", "inconclusive", "unverified_search"):
+                            lead.email_business_association_status = "external_domain_review"
+                            lead.email_association_reason = f"Found domain-matched email on {web_assoc} website '{host}'; pending website ownership review."
+                        else:
+                            lead.email_business_association_status = "matched"
+                            lead.email_association_reason = f"Domain-matched email discovered directly on audited website '{audit_target}'."
+                            if verified_found_res is not None and not verified_found_res.is_sendable:
+                                lead.is_quarantined = True
+                                lead.quarantine_reason = verified_found_res.exclusion_reason or f"Email verification failed: {verified_found_res.status}"
+                            elif getattr(lead, "is_quarantined", False) and not getattr(lead, "is_suppressed", False):
+                                q_reason_l = (getattr(lead, "quarantine_reason", "") or "").lower()
+                                if not any(t in q_reason_l for t in ("bounce", "complaint", "suppressed", "stop", "unsubscribe")):
+                                    lead.is_quarantined = False
+                                    lead.quarantine_reason = None
                         logger.info(
                             f"[audit_engine] Email corrected: {old_email_snapshot} → "
-                            f"{found_email} ({email_source})"
+                            f"{found_email} ({email_source}, verif={lead.email_verification_status})"
                         )
                     else:
                         logger.info(
                             f"[audit_engine] Discovered email '{found_email}' already assigned to lead {existing_lead.id}; preserving existing email '{lead.email}' to maintain unique constraint."
                         )
+                elif host and (lead.email or "").strip().lower() == found_email.lower():
+                    # Existing email was directly confirmed on the live audited website
+                    found_dom = found_email.split("@", 1)[1].strip().lower() if "@" in found_email else ""
+                    if found_dom:
+                        lead.email_domain = found_dom
+                        lead.email_domain_match = bool(
+                            found_dom == host or found_dom.endswith("." + host) or host.endswith("." + found_dom)
+                        )
+                    if not getattr(lead, "email_source_url", None):
+                        lead.email_source_url = audit_target
+                    if not getattr(lead, "email_source_type", None):
+                        lead.email_source_type = email_source or "audit_email_finder"
+                    if (
+                        getattr(lead, "website_association_status", None) == "verified_primary"
+                        and getattr(lead, "email_business_association_status", None) in (None, "", "unverified", "unverified_association", "external_domain_review")
+                    ):
+                        lead.email_business_association_status = "matched"
+                        lead.email_association_reason = f"Confirmed domain-matched email directly on live audited website '{audit_target}'."
 
         await _db_micro(_results_write)
     except Exception as e:

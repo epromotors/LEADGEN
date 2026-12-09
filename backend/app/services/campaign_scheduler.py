@@ -129,10 +129,11 @@ class CampaignScheduler:
         # Clean up finished worker tasks
         self._active_worker_tasks = {t for t in self._active_worker_tasks if not t.done()}
 
-        # Check local concurrency cap against active workers
-        active_worker_count = (
-            len(self._active_worker_tasks)
-            + len(campaign_lock_coordinator._active_in_process)
+        # Check local concurrency cap against active workers (avoid double-counting
+        # tasks that appear in both _active_worker_tasks and _active_in_process)
+        active_worker_count = max(
+            len(self._active_worker_tasks),
+            len(campaign_lock_coordinator._active_in_process),
         )
         if active_worker_count >= self.max_concurrent_workers:
             logger.info(
@@ -213,7 +214,7 @@ class CampaignScheduler:
             from app.engines.outreach_engine import run_campaign
             await run_campaign(campaign_id)
         except Exception as e:
-            logger.exception("Campaign scheduler: error executing campaign %s: %e", campaign_id, e)
+            logger.exception("Campaign scheduler: error executing campaign %s: %s", campaign_id, e)
 
 
 # Global singleton scheduler instance

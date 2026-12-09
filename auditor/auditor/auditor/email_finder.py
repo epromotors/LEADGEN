@@ -58,7 +58,7 @@ def _get_site_domain(website_url: str) -> str:
     """Return the registered domain without www, e.g. 'vertexindustries.es'."""
     parsed = urlparse(website_url)
     host = parsed.netloc or parsed.path
-    return host.lower().lstrip("www.")
+    return host.lower().removeprefix("www.")
 
 
 def _is_domain_email(email: str, site_domain: str) -> bool:
