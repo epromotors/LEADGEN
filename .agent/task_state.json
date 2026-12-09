@@ -1,13 +1,13 @@
 {
-  "phase": "AI Reply Classifier & Scraper Extensions — Working Checkpoint",
+  "phase": "Batch Discovery, Async Inbox Sync & Cloud AI Reply Classifier — Working Checkpoint",
   "status": "COMPLETE",
   "active_task": null,
-  "last_known_commit": "d12cc3e",
-  "working_tree_stash_commit": "abf47ea1ab15091ca130e8aaec598b64f8c33ec3",
-  "recovery_branch": "recovery/checkpoint-20261114-working",
-  "recovery_tag": "checkpoint-20261114-working",
-  "uncommitted_changes_at_snapshot": true,
-  "last_updated": "2026-11-14T11:15:00+05:30",
+  "last_known_commit": "b0688505d12ee6e3ceb14385742835aa53ef696a",
+  "working_tree_stash_commit": null,
+  "recovery_branch": "recovery/checkpoint-20261209-working",
+  "recovery_tag": "checkpoint-20261209-working",
+  "uncommitted_changes_at_snapshot": false,
+  "last_updated": "2026-12-09T13:03:00+05:30",
   "verification_items": {
     "P2_VERIFY_01_RUNTIME": {
       "name": "Runtime verification of browser provider (enabled & disabled modes, fixtures, API/PDF)",
@@ -50,6 +50,12 @@
       "status": "COMPLETE",
       "scope": "System scan, brain update, git recovery branch (recovery/checkpoint-20261114-working), git tag (checkpoint-20261114-working), git stash store, git bundle, and working-tree patch creation.",
       "acceptance_criteria": "Working checkpoint fully recoverable; 0 application code/DB mutations; frontend build passes; Python compiles cleanly; brain validator passes strict mode."
+    },
+    "CHECKPOINT_2026_12_09": {
+      "name": "Batch Discovery Command Center, Async Inbox Sync, Cloud AI Classifier & Stability Working Checkpoint",
+      "status": "COMPLETE",
+      "scope": "Verify regression suite and Vite production build; commit & push feature/ai-reply-classifier; create recovery branch recovery/checkpoint-20261209-working, tag checkpoint-20261209-working, verified git bundle, and recovery-checkpoint-2026-12-09.json.",
+      "acceptance_criteria": "Clean git working tree on feature/ai-reply-classifier, strict brain validation passes (62 factors), 39 targeted pytest tests pass, Vite build passes, and recovery branch/tag/bundle verified."
     }
   },
   "completed": [
@@ -81,7 +87,11 @@
     "AI Reply Classifier Phases 1-5 Complete: classifier engine, DB migration SQL/models, reply engine integration with REPLY_AI_MODE, NeedsReview UI/endpoint, and timeout hardening verified (commits 41f3299 through d12cc3e)",
     "Lead Discovery & Scraper Extensions: Scrape.do proxy scraping support, 3 local open-source Google Maps scrapers, and 68 Indian industrial location presets added",
     "Leads.jsx UI Guard: Stale audit count error boundary implemented to keep batch modal closed when stats request times out",
-    "Recovery Checkpoint 2026-11-14: Created recovery branch recovery/checkpoint-20261114-working, tag checkpoint-20261114-working, stash@{0}, git bundle, working tree patch, and untracked data backup"
+    "Recovery Checkpoint 2026-11-14: Created recovery branch recovery/checkpoint-20261114-working, tag checkpoint-20261114-working, stash@{0}, git bundle, working tree patch, and untracked data backup",
+    "Lead Discovery Batch Command Center: Sidecar storage (.data/), never-searched combination ledger (.searched.json), create_batches/restart/paginate APIs, and frontend discovery workbench verified",
+    "Outreach & Quota Fixes: Campaign 55 multi-lead session lifetime fix, UTC timezone-normalized daily email quota query, and non-blocking QueueHandler/QueueListener log rotation (5 MB + midnight IST) verified",
+    "Async Inbox Sync & Cloud AI Classifier: Background IMAP sync state lock (/replies/check, /replies/sync-status), Groq/Gemini cloud-first reply classification (REPLY_LLM_PROVIDER=auto), and START.bat Ollama auto-start verified",
+    "Recovery Checkpoint 2026-12-09: Created recovery branch recovery/checkpoint-20261209-working, tag checkpoint-20261209-working, verified git bundle, and pushed recovery refs to origin"
   ],
   "in_progress": [],
   "blocked": [],
@@ -94,14 +104,13 @@
     "audited_commit": "17cffe50a2a95ba861e67dbe3310cff6f475996f",
     "test_results": "234 passed, 1 skipped, 0 failed"
   },
-  "last_verified": "2026-11-14 (Working checkpoint created; python py_compile passes; Vite production build passes in 9.65s; brain validator strict_valid=true; git recovery branch, tag, stash, bundle, and patch generated)",
-  "last_checkpoint": "Working Checkpoint 2026-11-14 (AI Reply Classifier + Discovery Scrapers + Leads Modal Guard)",
+  "last_verified": "2026-12-09 (Working checkpoint created; pytest 39 passed in 22.28s; Vite build passed in 11.28s across 1931 modules; brain validator strict_valid=true; recovery branch, tag, and bundle verified and pushed)",
+  "last_checkpoint": "Working Checkpoint 2026-12-09 (Batch Discovery + Outreach/Quota/Logging Fixes + Cloud AI Reply Classifier)",
   "verification": {
     "brain_validator": "pass; strict mode pass with 62 code/registry/frontend factors",
-    "python_compile": "pass on all modified backend files",
-    "unit_tests": "pass (test_classifier_failure.py)",
-    "frontend_build": "pass: Vite production build completed in 9.65s (1,927 modules transformed, 0 errors)",
-    "git_recovery": "pass: recovery branch, tag, stash@{0}, verified bundle, and patch active"
+    "unit_tests": "pass (39 passed in 22.28s: test_discovery_batches, test_outreach_multi_lead_session, test_ai_reply_classifier, test_global_email_limit)",
+    "frontend_build": "pass: Vite production build completed in 11.28s (1931 modules transformed, 0 errors)",
+    "git_recovery": "pass: recovery/checkpoint-20261209-working branch, checkpoint-20261209-working tag, and verified bundle active and pushed to origin"
   },
   "deferred_features": [
     "Lighthouse integration",

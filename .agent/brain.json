@@ -3,7 +3,7 @@
     "name": "LEADGEN",
     "version": "7.2.0",
     "purpose": "Lead generation, website auditing, email deliverability verification, AI reply classification, PDF reporting, and outreach operations.",
-    "status": "Working checkpoint established; AI Reply Classifier (Phases 1-5) and Google Maps scraping extensions (Scrape.do, open-source CLIs) integrated; Leads.jsx batch audit modal stale count error guard deployed; working tree captured in recovery checkpoint branch and stash (2026-11-14)."
+    "status": "Working checkpoint established (2026-12-09); Batch Lead Discovery Command Center, Campaign 55 multi-lead outreach session hardening, UTC-normalized daily quota counting, queue-based log rotation, Ollama auto-start, and async IMAP + Groq/Gemini Cloud AI reply classifier committed cleanly on feature/ai-reply-classifier."
   },
   "architecture": {
     "frontend": "React 18 + Vite at frontend/ (Audits, Leads, Campaigns, Needs Review, Email Review, ApiUsage)",
@@ -86,10 +86,10 @@
     "LIMITATION: HTTP request duration is not TTFB or Core Web Vitals.",
     "STATUS: AI Reply Classifier Phases 1-5 integrated and operational on feature/ai-reply-classifier.",
     "STATUS: Multi-page browser crawl (Phase 3 WS-C) is implemented and verified; lab Core Web Vitals (WS-B) active.",
-    "RECOVERY_CHECKPOINT: 2026-11-14 working checkpoint secured via recovery branch recovery/checkpoint-20261114-working, tag checkpoint-20261114-working, stash@{0}, git bundle, and working-tree patch."
+    "RECOVERY_CHECKPOINT: 2026-12-09 working checkpoint secured via recovery branch recovery/checkpoint-20261209-working, tag checkpoint-20261209-working, git bundle, and pushed origin refs (superseding 2026-11-14 checkpoint)."
   ],
-  "current_phase": "AI Reply Classifier & Lead Discovery Scraper Extensions — Working Checkpoint Verified (2026-11-14).",
-  "next_action": "Working checkpoint established. Operator can resume development, test lead discovery scraping, or run tests with full rollback safety.",
+  "current_phase": "Batch Discovery, Async Inbox Sync & Cloud AI Reply Classifier — Working Checkpoint Verified (2026-12-09).",
+  "next_action": "Working checkpoint established and pushed to origin. Operator can deploy, continue feature work, or roll back safely to checkpoint-20261209-working.",
   "do_not_touch": [
     "protected original checkout C:\\Users\\LENOVO\\LEADGEN",
     "docs/LEADGEN_MASTER_PRODUCT_PLAN.md (read-only product plan)",
@@ -97,9 +97,8 @@
     "application source code during documentation/audit tasks"
   ],
   "verification_commands": [
-    "python scripts/validate_agent_brain.py --strict --report",
-    "python -m pytest tests/test_classifier_failure.py -v",
-    "python -m py_compile backend/app/config.py backend/app/services/api_usage_service.py backend/app/services/lead_discovery_service.py backend/app/services/provider_key_manager.py",
+    "python scripts/validate_agent_brain.py --strict",
+    "python -m pytest tests/test_discovery_batches.py tests/test_outreach_multi_lead_session.py tests/test_ai_reply_classifier.py tests/test_global_email_limit.py -q",
     "npm run build (from frontend)"
   ],
   "source_of_truth": {
@@ -113,6 +112,6 @@
     "status_report": "docs/LEADGEN_CURRENT_IMPLEMENTATION_STATUS.md",
     "architecture_doc": "docs/LEADGEN_SYSTEM_ARCHITECTURE_PRODUCT_DOCUMENTATION.md",
     "master_product_plan": "docs/LEADGEN_MASTER_PRODUCT_PLAN.md",
-    "recovery_checkpoint": ".agent/snapshots/recovery-checkpoint-2026-11-14.json"
+    "recovery_checkpoint": ".agent/snapshots/recovery-checkpoint-2026-12-09.json"
   }
 }
